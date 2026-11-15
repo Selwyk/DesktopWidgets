@@ -1,0 +1,56 @@
+# Outputs rebuilt by the SDK and verification scripts
+**/bin/
+**/obj/
+/.tools/
+/artifacts/
+*.dll
+*.exe
+*.pdb
+*.zip
+*.zip.sha256
+
+# Local work contracts, validation history and generated evidence
+/work/
+/docs/REPORT.md
+/docs/TEST-RESULTS.md
+/docs/TEST-PLAN.md
+/docs/images/
+
+# Personal profiles, protected credentials and local environment
+/~/
+.env
+.env.*
+!.env.example
+**/secrets/
+**/settings.json
+**/settings.json.*
+*.bin
+*.pfx
+*.p12
+*.key
+*.pem
+.azure/
+.aws/
+.ssh/
+
+# IDE, caches and temporary files
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+*.tmp
+*.tmp-*
+*.bak
+*.corrupt-*
+*.orig
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini

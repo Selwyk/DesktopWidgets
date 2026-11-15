@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF><UseWindowsForms>true</UseWindowsForms><ImplicitUsings>disable</ImplicitUsings>
+    <ApplicationManifest>app.manifest</ApplicationManifest><AssemblyName>DesktopWidgets</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../DesktopWidgets.Core/DesktopWidgets.Core.csproj" />
+    <ProjectReference Include="../DesktopWidgets.Audio/DesktopWidgets.Audio.csproj" />
+    <ProjectReference Include="../DesktopWidgets.HomeAssistant/DesktopWidgets.HomeAssistant.csproj" />
+  </ItemGroup>
+</Project>

@@ -17,6 +17,7 @@ public sealed class AppHost : IDisposable
     public IAudioProvider Audio { get; }
     public IHomeAssistantProvider HomeAssistant { get; }
     public IHomeAssistantCredentialStore Credentials { get; }
+    public NotificationEffects Notifications { get; }
     public BarManager Manager { get; }
     public string? Status { get; private set; }
     public bool TrayVisible => tray?.Visible == true;
@@ -28,6 +29,8 @@ public sealed class AppHost : IDisposable
         Credentials = credentials ?? new DpapiCredentialStore(data);
         store = new ConfigurationStore(Path.Combine(data, "settings.json"));
         var loaded = store.Load(); Status = loaded.Warning;
+        Notifications = new(Application.Current.Dispatcher, HomeAssistant as IEntityEventSource, message => LocalLog.Write(data, message));
+        Notifications.ReplaceRules(loaded.Configuration);
         Manager = new(loaded.Configuration, config =>
         {
             var window = new BarWindow(this, config.Id, diagnostics);
@@ -112,12 +115,45 @@ public sealed class AppHost : IDisposable
         if (disposed || exiting || loading) return;
         saveTimer.Stop(); saveTimer.Start();
     }
+    public bool SaveNotificationSettings(bool enabled, List<NotificationRule> rules)
+    {
+        var configuration = Manager.Configuration;
+        var previous = (configuration.NotificationsEnabled, configuration.NotificationRules);
+        configuration.NotificationsEnabled = enabled;
+        configuration.NotificationRules = rules;
+        if (SaveNow())
+        {
+            Notifications.ReplaceRules(configuration);
+            return true;
+        }
+        (configuration.NotificationsEnabled, configuration.NotificationRules) = previous;
+        return false;
+    }
+    public bool SaveDeviceProfile(HomeDeviceProfile profile)
+    {
+        var configuration = Manager.Configuration;
+        var previous = configuration.HomeDevices;
+        if (previous.Count >= HomeDeviceProfile.MaxProfiles && !previous.Any(item => item.EntityId == profile.EntityId))
+        {
+            ShowError("Se alcanzó el máximo de dispositivos configurados.");
+            return false;
+        }
+        configuration.HomeDevices = previous.Where(item => item.EntityId != profile.EntityId).Append(profile).ToList();
+        if (!SaveNow())
+        {
+            configuration.HomeDevices = previous;
+            return false;
+        }
+        Notifications.ReplaceRules(configuration);
+        Manager.RefreshAll();
+        return true;
+    }
     private void OnSave(object? sender, EventArgs args) { saveTimer.Stop(); SaveNow(); }
     public bool SaveNow()
     {
         try { store.Save(Manager.Configuration); Status = null; return true; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
-        { LocalLog.Write(data, $"Guardar configuración: {ex.GetType().Name} 0x{ex.HResult:X8}"); ShowError(ex is InvalidOperationException ? ex.Message : "No se pudo guardar la configuración. Los cambios permanecen en memoria."); return false; }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
+        { LocalLog.Write(data, $"Guardar configuración: {ex.GetType().Name} 0x{ex.HResult:X8}"); ShowError(ex is InvalidOperationException or InvalidDataException ? ex.Message : "No se pudo guardar la configuración. Los cambios permanecen en memoria."); return false; }
     }
     public void ShowError(string message)
     {
@@ -135,6 +171,6 @@ public sealed class AppHost : IDisposable
         Manager.Changed -= ScheduleSave;
         selector?.Close(); editor?.Close(); homeAssistantSetup?.Close(); Manager.Shutdown(); SaveNow();
         if (tray != null) { tray.Visible = false; tray.ContextMenuStrip?.Dispose(); tray.Dispose(); tray = null; }
-        HomeAssistant.Dispose(); Audio.Dispose(); disposed = true;
+        Notifications.Dispose(); HomeAssistant.Dispose(); Audio.Dispose(); disposed = true;
     }
 }

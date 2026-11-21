@@ -18,7 +18,9 @@ internal sealed class FakeHomeAssistant : IAsyncDisposable
     public const string Token = "synthetic-local-test-token";
     private readonly WebApplication app;
     private readonly ConcurrentDictionary<string, HomeAssistantLight> lights = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, object> observations = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<int, Peer> peers = new();
+    private object doorState = DoorState(null, null);
     private int next, connections, services, maxActive, trapHits;
     public int Connections => Volatile.Read(ref connections);
     public int Services => Volatile.Read(ref services);
@@ -26,12 +28,21 @@ internal sealed class FakeHomeAssistant : IAsyncDisposable
     public int TrapHits => Volatile.Read(ref trapHits);
     public bool RejectAuth, RejectSubscription, RestUnauthorized, RedirectSnapshot, RedirectSocket;
     public string ServiceMode = "normal";
+    public ConcurrentQueue<string> Commands { get; } = new();
+    public bool RejectRegistries, LegacyRegistry, MalformedRegistries;
+    public object EntityRegistry { get; set; } = new { entities = new[] { new { ei = "binary_sensor.fixture_entry", ai = "hall", di = "door", pl = "mqtt" } } };
+    public object DeviceRegistry { get; set; } = new[] { new { id = "door", name = "Contacto real simulado", area_id = "living" } };
+    public object AreaRegistry { get; set; } = new[] { new { area_id = "hall", name = "Entrada" }, new { area_id = "living", name = "Salón" } };
+    public Func<string, Task>? OnCommand { get; set; }
     public Uri Address { get; private set; } = null!;
     private FakeHomeAssistant(WebApplication app)
     {
         this.app = app;
         lights["light.desk"] = new("light.desk", "Escritorio", LightPowerState.Off, 40, true, DateTimeOffset.UtcNow);
         lights["light.sofa"] = new("light.sofa", "Sofá", LightPowerState.On, null, false, DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        observations["binary_sensor.fixture_entry"] = PassiveState("binary_sensor.fixture_entry", "off", "Entrada sintética", "door", now, now);
+        observations["alarm_control_panel.fixture_panel"] = PassiveState("alarm_control_panel.fixture_panel", "disarmed", "Panel sintético", null, now, now);
     }
     public static async Task<FakeHomeAssistant> StartAsync()
     {
@@ -43,7 +54,9 @@ internal sealed class FakeHomeAssistant : IAsyncDisposable
         {
             if (!fixture.Authorized(context) || fixture.RestUnauthorized) { context.Response.StatusCode = 401; return; }
             if (fixture.RedirectSnapshot) { context.Response.Redirect("/trap"); return; }
-            var objects = fixture.lights.Values.Select(StateObject).Append(new { entity_id = "sensor.fake", state = "25", attributes = new { friendly_name = "Not a light" } });
+            var objects = fixture.lights.Values.Select(StateObject)
+                .Append(new { entity_id = "sensor.fake", state = "25", attributes = new { friendly_name = "Not a light" } })
+                .Append(Volatile.Read(ref fixture.doorState)).Concat(fixture.observations.Values);
             await context.Response.WriteAsJsonAsync(objects);
         });
         fixture.app.MapGet("/trap", () => { Interlocked.Increment(ref fixture.trapHits); return Results.Json(Array.Empty<object>()); });
@@ -64,12 +77,36 @@ internal sealed class FakeHomeAssistant : IAsyncDisposable
         {
             await peer.SendAsync(new { type = "auth_required", ha_version = "fixture" });
             using var auth = await ReceiveAsync(socket, context.RequestAborted);
-            if (RejectAuth || auth.RootElement.GetProperty("access_token").GetString() != Token) { await peer.SendAsync(new { type = "auth_invalid", message = "Rejected" }); return; }
+            if (RejectAuth || auth.RootElement.GetProperty("access_token").GetString() != Token)
+            {
+                await peer.SendAsync(new { type = "auth_invalid", message = "Rejected" });
+                // Give the client a chance to receive the rejection before tearing down TCP.
+                await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, context.RequestAborted);
+                return;
+            }
             await peer.SendAsync(new { type = "auth_ok", ha_version = "fixture" });
             using var subscription = await ReceiveAsync(socket, context.RequestAborted);
             if (subscription.RootElement.GetProperty("event_type").GetString() != "state_changed") throw new InvalidOperationException("Wrong subscription");
             await peer.SendAsync(new { id = 1, type = "result", success = !RejectSubscription, result = (object?)null });
-            while (socket.State == WebSocketState.Open) { using var ignored = await ReceiveAsync(socket, context.RequestAborted); }
+            while (socket.State == WebSocketState.Open)
+            {
+                using var request = await ReceiveAsync(socket, context.RequestAborted);
+                var type = request.RootElement.GetProperty("type").GetString()!;
+                var commandId = request.RootElement.GetProperty("id").GetInt32();
+                Commands.Enqueue(type);
+                if (OnCommand != null) await OnCommand(type);
+                var success = !RejectRegistries && !(LegacyRegistry && type == "config/entity_registry/list_for_display");
+                object? result = type switch
+                {
+                    "config/entity_registry/list_for_display" => EntityRegistry,
+                    "config/entity_registry/list" => new[] { new { entity_id = "binary_sensor.fixture_entry", device_id = "door", area_id = "hall", platform = "mqtt" } },
+                    "config/device_registry/list" => DeviceRegistry, "config/area_registry/list" => AreaRegistry,
+                    "subscribe_events" => null,
+                    _ => throw new InvalidOperationException("Unexpected command: " + type)
+                };
+                if (type == "subscribe_events") success = true;
+                await peer.SendAsync(new { id = commandId, type = "result", success, result = MalformedRegistries && type != "subscribe_events" ? "malformed" : result });
+            }
         }
         catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or JsonException or IOException) { }
         finally { peers.TryRemove(id, out _); socket.Abort(); }
@@ -99,8 +136,41 @@ internal sealed class FakeHomeAssistant : IAsyncDisposable
     }
     public async Task RemoveAsync(string id)
     {
-        lights.TryRemove(id, out _); await BroadcastAsync(new { id = 1, type = "event", @event = new { event_type = "state_changed", time_fired = DateTimeOffset.UtcNow, data = new { entity_id = id, old_state = (object?)null, new_state = (object?)null } } });
+        lights.TryRemove(id, out _); observations.TryRemove(id, out _);
+        await BroadcastAsync(new { id = 1, type = "event", @event = new { event_type = "state_changed", time_fired = DateTimeOffset.UtcNow, data = new { entity_id = id, old_state = (object?)null, new_state = (object?)null } } });
     }
+    public Task RegistryChangedAsync() => BroadcastAsync(new { id = 2, type = "event", @event = new { event_type = "area_registry_updated", data = new { action = "update" } } });
+    public Task SetPassiveAsync(string id, string value, string name, string? deviceClass, DateTimeOffset changed, DateTimeOffset updated,
+        Dictionary<string, object?>? attributes = null)
+    {
+        var state = PassiveState(id, value, name, deviceClass, changed, updated, attributes);
+        observations[id] = state;
+        return BroadcastAsync(new { id = 1, type = "event", @event = new { event_type = "state_changed", time_fired = updated, data = new { entity_id = id, new_state = state } } });
+    }
+    private static object PassiveState(string id, string value, string name, string? deviceClass, DateTimeOffset changed, DateTimeOffset updated,
+        Dictionary<string, object?>? attributes = null)
+    {
+        var metadata = attributes == null ? new Dictionary<string, object?>() : new(attributes);
+        metadata["friendly_name"] = name;
+        metadata["device_class"] = deviceClass;
+        return new { entity_id = id, state = value, last_changed = changed, last_updated = updated, attributes = metadata };
+    }
+    public async Task SetDoorEventAsync(DateTimeOffset occurrence, string kind, bool broadcast = true)
+    {
+        var state = DoorState(occurrence, kind);
+        Volatile.Write(ref doorState, state);
+        if (broadcast) await BroadcastAsync(new
+        {
+            id = 1, type = "event",
+            @event = new { event_type = "state_changed", time_fired = DateTimeOffset.UtcNow, data = new { entity_id = "event.door", new_state = state } }
+        });
+    }
+    private static object DoorState(DateTimeOffset? occurrence, string? kind) => new
+    {
+        entity_id = "event.door", state = occurrence?.ToString("O") ?? "unknown",
+        last_changed = occurrence, last_updated = DateTimeOffset.UtcNow,
+        attributes = new { friendly_name = "Telefonillo sintético", device_class = "doorbell", event_type = kind, event_types = new[] { "press", "hold" } }
+    };
     private Task SendLightAsync(HomeAssistantLight light) => BroadcastAsync(new { id = 1, type = "event", @event = new { event_type = "state_changed", time_fired = light.UpdatedAt, data = new { entity_id = light.EntityId, old_state = (object?)null, new_state = StateObject(light) } } });
     private async Task BroadcastAsync(object value) { foreach (var peer in peers.Values) { try { await peer.SendAsync(value); } catch (WebSocketException) { } } }
     public async Task SendRawAsync(string value) { foreach (var peer in peers.Values) await peer.SendRawAsync(value); }

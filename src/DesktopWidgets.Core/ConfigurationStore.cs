@@ -11,6 +11,7 @@ public interface IConfigurationStore
 }
 public sealed class ConfigurationStore(string path) : IConfigurationStore
 {
+    private const int MaximumBytes = 2_000_000;
     public string Path { get; } = System.IO.Path.GetFullPath(path);
     private bool readOnly;
     public ConfigurationLoad Load()
@@ -36,7 +37,7 @@ public sealed class ConfigurationStore(string path) : IConfigurationStore
     private static AppConfiguration Read(string path)
     {
         var info = new FileInfo(path);
-        if (info.Length > 2_000_000) throw new InvalidDataException("Configuración demasiado grande.");
+        if (info.Length > MaximumBytes) throw new InvalidDataException("Configuración demasiado grande.");
         var root = JsonNode.Parse(File.ReadAllText(path)) as JsonObject ?? throw new InvalidDataException("Raíz inválida.");
         var version = (root["Version"] ?? root["version"])?.GetValue<int>() ?? 0;
         if (version > AppConfiguration.CurrentVersion) throw new FutureVersionException();
@@ -56,7 +57,7 @@ public sealed class ConfigurationStore(string path) : IConfigurationStore
             }
             root.Remove("version"); root["Version"] = AppConfiguration.CurrentVersion;
         }
-        if (version == 1)
+        if (version is >= 1 and < AppConfiguration.CurrentVersion)
         {
             // Additive migration: existing bars, IDs, lists, aliases and coordinates are unchanged.
             root.Remove("version"); root["Version"] = AppConfiguration.CurrentVersion;
@@ -73,15 +74,19 @@ public sealed class ConfigurationStore(string path) : IConfigurationStore
         try
         {
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
-            { JsonSerializer.Serialize(stream, configuration, ConfigurationJson.Options); stream.Flush(true); }
+            {
+                JsonSerializer.Serialize(stream, configuration, ConfigurationJson.Options);
+                if (stream.Length > MaximumBytes) throw new InvalidDataException("Configuración demasiado grande.");
+                stream.Flush(true);
+            }
             if (File.Exists(Path))
             {
-                // Retain an immutable V0.1 rollback copy before the first V2 save.
+                // Retain an immutable rollback copy before an upgrade.
                 try
                 {
                     var oldRoot = JsonNode.Parse(File.ReadAllText(Path));
                     var oldVersion = (oldRoot?["Version"] ?? oldRoot?["version"])?.GetValue<int>();
-                    if (oldVersion == 1) File.Copy(Path, Path + ".v1-" + Guid.NewGuid().ToString("N") + ".bak");
+                    if (oldVersion is >= 1 and < AppConfiguration.CurrentVersion) File.Copy(Path, Path + $".v{oldVersion}-" + Guid.NewGuid().ToString("N") + ".bak");
                 }
                 catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException) { /* corrupt primary is handled below */ }
                 // Do not replace a good backup with a known-corrupt primary.

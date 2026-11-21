@@ -1,9 +1,9 @@
-# Home Assistant · Guía breve V0.2
+# Home Assistant · Guía breve V0.5
 
-1. Abre tu Home Assistant. En tu perfil → **Seguridad** → **Tokens de acceso de larga duración**, crea uno para Desktop Widgets y cópialo. Utiliza un usuario con los permisos necesarios para ver/controlar las luces. [Autenticación oficial](https://www.home-assistant.io/docs/authentication/).
+1. Abre tu Home Assistant. En tu perfil → **Seguridad** → **Tokens de acceso de larga duración**, crea uno para Desktop Widgets y cópialo. Utiliza un usuario con acceso a las entidades que quieres ver y a las acciones de iluminación que quieras usar. [Autenticación oficial](https://www.home-assistant.io/docs/authentication/).
 2. En Desktop Widgets: bandeja o ⋯ → **Home Assistant…**. Activa la conexión, escribe la dirección exacta (por ejemplo `http://homeassistant.local:8123/`) y pega el token en el campo protegido. Pulsa **Guardar y conectar**. No pegues el token en chats, JSON ni informes.
-3. Editor → elige una barra → **Home Assistant · luces individuales** → Compacta/Expandida/Ambas → **Elegir luces…**. Busca, marca las deseadas, usa la selección y guarda las barras. Se guardan por `entity_id`. El catálogo no añade nada automáticamente. Puedes mezclar luces con audio.
-4. En cada lista puedes ordenar, quitar y asignar alias. **Elegir / cambiar luces** remapea una luz o define el conjunto del contador. El catálogo general permite añadir contador y conexión. La presentación afecta a la compacta; Auto usa solo icono para cada luz.
+3. En el editor, elige una barra y la vista, y abre **Home Assistant → Elegir entidades…**. Busca por nombre o ID o filtra por luces, sensores binarios, alarmas, eventos, televisores/reproductores o sensores. Marca las entidades, pulsa **Usar selección** y guarda las barras.
+4. En cada lista puedes ordenar, quitar y asignar alias. **Elegir / cambiar entidades…** sustituye un vínculo o ajusta las luces del contador. La presentación automática compacta usa un icono para indicadores individuales.
 
 El clic de una luz compacta es informativo. Para accionarla, selecciona su instancia en el editor y cambia el comportamiento a **Alternar encendido / apagado**, o usa las acciones explícitas del menú derecho. En expandida: botón on/off e intensidad cuando se soporta; pulsa **Aplicar** para enviarla. Un error no se representa como éxito. El estado desconocido o desconectado deshabilita las acciones.
 
@@ -13,15 +13,26 @@ El clic de una luz compacta es informativo. Para accionarla, selecciona su insta
 
 **Errores.** “Token rechazado” requiere corregir permisos/token y volver a guardar; no se reintenta indefinidamente con credenciales rechazadas. Con fallo de red se reconecta automáticamente. Las luces pasan a `?`, conservan su selección y no aceptan comandos; audio continúa. `!` significa que HA informa “unavailable”. Un contador `?/N` está desconectado; `x/N ?` contiene alguna entidad desconocida/no disponible. Las entidades eliminadas siguen guardadas y pueden remapearse desde el editor.
 
-**Compatibilidad.** V0.2 migra la configuración V0.1 al guardar y conserva `settings.json.v1-*.bak`. Para volver a V0.1, sal completamente y restaura esa copia con nombre `settings.json`, conservando primero la V2. Extrae el ZIP completo; requiere .NET Desktop Runtime 10 x64. Las luces que HA exponga como grupos también son entidades `light.*`; elige las individuales si quieres control por bombilla.
+**Compatibilidad.** La versión 0.5.2 conserva el esquema V6 de 0.5.1 y actualiza perfiles V1–V5 en el primer guardado con una copia original. Las luces que HA exponga como grupos también son entidades `light.*`. Elige las individuales si quieres control por bombilla.
 
-**Límites:** color no implementado; solo on/off e intensidad cuando se anuncia. Las pruebas técnicas usan un simulador REST/WebSocket. Comprueba la integración con tus dispositivos mediante los pasos siguientes.
+En el selector, **Agrupar por** ofrece Tipo → Área → Dispositivo, Área → Tipo → Dispositivo e Integración → Tipo → Área → Dispositivo. Puedes mantener varias ramas abiertas. Los contadores muestran el total y las seleccionadas de cada nodo; durante una búsqueda conservan el total del grupo, aunque se filtren sus hijos. Busca también por nombre de área, dispositivo o integración. Al limpiar la búsqueda reaparece tu expansión anterior. El modo y las ramas se conservan durante el diálogo; no modifican el orden de los módulos ni los ajustes del servidor.
 
-La validación breve de una instalación consiste en estas cuatro comprobaciones:
+Las asociaciones proceden de los registros de Home Assistant, nunca de parecidos entre nombres. Un área propia de entidad prevalece sobre la de su dispositivo. Si faltan datos o permisos aparecen **Sin área**, **Sin dispositivo** o **Sin integración**, y las entidades siguen siendo seleccionables. La integración es la plataforma registrada por HA, como `mqtt` o `template`, no un nombre de instancia inferido. El texto de los nodos y entidades se ajusta en varias líneas; pasa el puntero para ver nombres completos, contexto y `entity_id`.
 
-1. Configurar la conexión y ver tus luces en el catálogo.
-2. Cambiar una luz desde HA y observar el icono actualizarse.
-3. Añadir dos luces a una barra compacta y guardar.
-4. Habilitar el control de una luz y probarlo desde el widget.
+La conexión compartida lee `config/entity_registry/list_for_display`, `config/device_registry/list` y `config/area_registry/list`. Si HA no admite el formato compacto se intenta `config/entity_registry/list`. Los cambios de registros y las reconexiones renuevan la caché; si HA no permite suscribir esos eventos, se renueva al reconectar. Expandir, buscar o cambiar de agrupación opera localmente. No se envían comandos para crear o modificar áreas, dispositivos ni entidades. Los metadatos permanecen en memoria.
 
-No hace falta repetir DPI, reinicios de Windows ni desconexiones físicas de V0.1.
+## Alarma, puerta y telefonillo
+
+- **Alarma.** Elige el panel que expone tu integración. En **Avisos de entidades…**, puedes elegir **Entra en un estado → ALARMA DISPARADA** con prioridad crítica o una transición con origen y destino. El indicador es de solo lectura. Los avisos se muestran mientras Desktop Widgets está ejecutándose y no sustituyen a los de Ring. [Estados de alarma en Home Assistant](https://www.home-assistant.io/integrations/alarm_control_panel/).
+- **Puerta.** Elige el sensor de contacto. Si Home Assistant lo identifica con la clase `door`, se muestra **Abierta** o **Cerrada**. Selecciona su instancia en el editor para ajustar los colores `#RRGGBB` de los dos estados. Configura reglas independientes para apertura, cierre, pérdida o recuperación de disponibilidad. [Clases de sensor binario](https://www.home-assistant.io/integrations/binary_sensor/).
+- **Telefonillo.** Elige la entidad de llamadas, normalmente un `event.*` de clase `doorbell`. En **Ocurre un evento**, el editor sugiere los tipos anunciados por Home Assistant. Puedes usar el tipo de llamada publicado (habitualmente `ring`) o dejarlo vacío para cualquier ocurrencia de esa entidad. Si tu instalación expone las llamadas como sensor binario, selecciónalo y usa una transición conforme a su comportamiento. [Integración oficial Ring](https://www.home-assistant.io/integrations/ring/).
+
+El tooltip actualiza el tiempo mientras está abierto. Una conexión nueva toma el estado actual como referencia. Las llamadas que ya consten en esa referencia aparecen como última ocurrencia sin generar un aviso. Puedes probar los efectos desde el editor. [Opciones del editor de avisos](../README.md#avisos-de-entidades).
+
+## Televisores, lavadoras y sensores
+
+- **Televisor.** Añade el `media_player.*` correspondiente. Puedes configurar los colores de encendido, apagado y espera. Si el reproductor queda no disponible al apagarlo, vincula un sensor binario que indique la alimentación real. El indicador conserva la disponibilidad propia del reproductor y muestra la inferencia del sensor en el tooltip. Los avisos **Encendido confirmado** y **Apagado confirmado** se distinguen de los cambios de reproducción y de la pérdida de disponibilidad. [Integración LG webOS](https://www.home-assistant.io/integrations/webostv/).
+- **Lavadora.** Añade el `sensor.*` principal. El icono publicado de lavadora permite detectarla automáticamente. Si hay duda, elige **Configurar dispositivo… → Lavadora**. Allí puedes vincular sensores de ejecución, fin, error y tiempo. Para un evento compartido, escribe o elige el tipo de evento de finalización. Usa **Avisos de entidades… → Fin de lavado** o **Error de lavadora** y selecciona sonido, parpadeo y prioridad. [SmartThinQ LGE Sensors](https://github.com/ollo69/ha-smartthinq-sensors).
+- **Sensor genérico.** Muestra el valor y la unidad publicados. **Configurar dispositivo… → Sensor genérico** deja explícito este modo aunque Home Assistant publique un icono de lavadora.
+
+La duración restante es la última lectura de Home Assistant. La estimación de fin y el progreso se ocultan cuando la lectura ha perdido vigencia. La opción de validez admite de 1 a 120 minutos y empieza en 15. El cero solo indica lo que publicó el sensor de tiempo. La finalización se confirma por una señal o un cambio de ejecución explícito.

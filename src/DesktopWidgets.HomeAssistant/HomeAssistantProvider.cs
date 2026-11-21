@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Net.WebSockets;
 using System.Text.Json;
@@ -6,7 +7,7 @@ using DesktopWidgets.Core;
 
 namespace DesktopWidgets.HomeAssistant;
 
-public sealed class HomeAssistantProvider : IHomeAssistantProvider
+public sealed class HomeAssistantProvider : IHomeAssistantProvider, IEntityEventSource
 {
     private readonly object gate = new();
     private readonly SemaphoreSlim configurationGate = new(1, 1);
@@ -16,6 +17,9 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider
     private readonly TimeSpan confirmationTimeout;
     private readonly Dictionary<string, HomeAssistantLight> lights = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> versions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> entityVersions = new(StringComparer.Ordinal);
+    private ImmutableDictionary<string, EntityObservation> entities = ImmutableDictionary<string, EntityObservation>.Empty;
+    private EntityRegistryCatalog registry = EntityRegistryCatalog.Empty;
     private readonly Dictionary<string, LightOperation> operations = new(StringComparer.Ordinal);
     private HomeAssistantViewState state = HomeAssistantViewState.Empty;
     private CancellationTokenSource? connectionCancellation;
@@ -32,6 +36,8 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider
     public string Id => "homeassistant";
     public HomeAssistantViewState State => Volatile.Read(ref state);
     public event Action? Changed;
+    // Serialized under gate. Consumers should use the payload without calling back into the provider.
+    public event Action<EntityFeed>? EntityFeedChanged;
     public void Start() => ObjectDisposedException.ThrowIf(disposed, this);
     public async Task ConfigureAsync(HomeAssistantConnectionSettings settings, string? token, CancellationToken cancellationToken = default)
     {
@@ -45,7 +51,8 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider
             {
                 ObjectDisposedException.ThrowIf(disposed, this);
                 connectionCancellation?.Dispose(); connectionCancellation = null; connectionTask = null;
-                lights.Clear(); versions.Clear(); operations.Clear(); generation++;
+                lights.Clear(); versions.Clear(); operations.Clear(); entityVersions.Clear(); entities = entities.Clear(); generation++;
+                registry = EntityRegistryCatalog.Empty;
             }
             if (!settings.Enabled || string.IsNullOrWhiteSpace(settings.ServerUrl)) { Publish(HomeAssistantConnectionState.Unconfigured); return; }
             Uri server;
@@ -75,7 +82,17 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider
                 lock (gate)
                 {
                     lights.Clear(); versions.Clear();
-                    foreach (var light in snapshot.Where(l => HomeAssistantContract.IsLight(l.EntityId))) { lights[light.EntityId] = light; versions[light.EntityId] = light.UpdatedAt; }
+                    foreach (var light in snapshot.Lights.Where(l => HomeAssistantContract.IsLight(l.EntityId))) { lights[light.EntityId] = light; versions[light.EntityId] = light.UpdatedAt; }
+                    entityVersions.Clear();
+                    var catalog = entities.Clear().ToBuilder();
+                    foreach (var observation in snapshot.Entities.Where(x => HomeEntityCatalog.Domain(x.EntityId) != null))
+                    {
+                        catalog[observation.EntityId] = observation;
+                        entityVersions[observation.EntityId] = observation.UpdatedAt;
+                    }
+                    entities = catalog.ToImmutable();
+                    registry = snapshot.Registry;
+                    EntityFeedChanged?.Invoke(new EntityBaseline(snapshot.Entities));
                 }
                 Publish(HomeAssistantConnectionState.Connected);
                 attempt = 0;
@@ -96,12 +113,37 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider
     }
     private void Apply(HomeAssistantChange change, long? expectedGeneration = null)
     {
+        if (change.Registry is { } updated)
+        {
+            lock (gate) { if (disposed) return; registry = updated; SetSnapshotLocked(state.Connection, state.Error); }
+            Changed?.Invoke(); return;
+        }
         lock (gate)
         {
-            if (disposed || (expectedGeneration != null && expectedGeneration != generation) || !HomeAssistantContract.IsLight(change.EntityId)) return;
-            if (versions.TryGetValue(change.EntityId, out var version) && change.OccurredAt < version) return;
-            versions[change.EntityId] = change.OccurredAt;
-            if (change.Light == null) lights.Remove(change.EntityId); else lights[change.EntityId] = change.Light;
+            if (disposed || (expectedGeneration != null && expectedGeneration != generation)) return;
+            var entityChanged = false;
+            if (state.Connection == HomeAssistantConnectionState.Connected && change.Observation is { } observation)
+            {
+                EntityFeedChanged?.Invoke(new EntityUpdate(observation));
+                if (HomeEntityCatalog.Domain(change.EntityId) != null &&
+                    (!entityVersions.TryGetValue(change.EntityId, out var last) || observation.UpdatedAt > last))
+                {
+                    entityVersions[change.EntityId] = observation.UpdatedAt;
+                    var earlier = entities.GetValueOrDefault(change.EntityId)?.Occurrence;
+                    if (earlier != null && (observation.Occurrence == null || observation.Occurrence.Timestamp < earlier.Timestamp))
+                        observation = observation with { Occurrence = earlier };
+                    entities = change.Removed ? entities.Remove(change.EntityId) : entities.SetItem(change.EntityId, observation);
+                    entityChanged = true;
+                }
+            }
+            var lightChanged = HomeAssistantContract.IsLight(change.EntityId)
+                && (!versions.TryGetValue(change.EntityId, out var version) || change.OccurredAt >= version);
+            if (lightChanged)
+            {
+                versions[change.EntityId] = change.OccurredAt;
+                if (change.Light == null) lights.Remove(change.EntityId); else lights[change.EntityId] = change.Light;
+            }
+            if (!entityChanged && !lightChanged) return;
             SetSnapshotLocked(state.Connection, state.Error);
         }
         Changed?.Invoke();
@@ -111,8 +153,12 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider
         lock (gate) { if (disposed) return; SetSnapshotLocked(connection, error); }
         Changed?.Invoke();
     }
-    private void SetSnapshotLocked(HomeAssistantConnectionState connection, string? error) => Volatile.Write(ref state,
-        new(connection, new ReadOnlyDictionary<string, HomeAssistantLight>(new Dictionary<string, HomeAssistantLight>(lights, StringComparer.Ordinal)), new ReadOnlyDictionary<string, LightOperation>(new Dictionary<string, LightOperation>(operations, StringComparer.Ordinal)), error));
+    private void SetSnapshotLocked(HomeAssistantConnectionState connection, string? error)
+    {
+        var disconnected = state.Connection == HomeAssistantConnectionState.Connected && connection != HomeAssistantConnectionState.Connected;
+        Volatile.Write(ref state, new(connection, new ReadOnlyDictionary<string, HomeAssistantLight>(new Dictionary<string, HomeAssistantLight>(lights, StringComparer.Ordinal)), new ReadOnlyDictionary<string, LightOperation>(new Dictionary<string, LightOperation>(operations, StringComparer.Ordinal)), error) { Entities = entities, Registry = registry });
+        if (disconnected) EntityFeedChanged?.Invoke(new EntityFeedDisconnected());
+    }
     private void SetOperation(string id, bool pending, string? error = null, long? expectedGeneration = null)
     {
         lock (gate) { if (disposed || (expectedGeneration != null && expectedGeneration != generation)) return; operations[id] = new(pending, error); SetSnapshotLocked(state.Connection, state.Error); }
@@ -185,6 +231,6 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider
     {
         Task? running;
         lock (gate) { if (disposed) return; disposed = true; connectionCancellation?.Cancel(); running = connectionTask; }
-        running?.GetAwaiter().GetResult(); connectionCancellation?.Dispose(); Changed = null;
+        running?.GetAwaiter().GetResult(); connectionCancellation?.Dispose(); Changed = null; EntityFeedChanged = null;
     }
 }

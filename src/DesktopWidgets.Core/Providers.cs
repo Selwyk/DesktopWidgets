@@ -1,9 +1,10 @@
 namespace DesktopWidgets.Core;
 
 public enum Availability { Available, Unavailable, Unknown, Unsupported, Reconnecting }
-public sealed record EndpointState(Availability Availability, string Name, int? Volume = null, bool? Muted = null, string? Error = null)
+public sealed record EndpointState(Availability Availability, string Name, int? Volume = null, bool? Muted = null, string? Error = null, bool MuteControlSupported = true)
 {
     public static EndpointState Missing { get; } = new(Availability.Unavailable, "No disponible");
+    public bool CanToggleMute => Availability == Availability.Available && Muted.HasValue && MuteControlSupported;
 }
 public sealed record AudioState(EndpointState Output, EndpointState Input);
 public interface IWidgetProvider : IDisposable
@@ -18,12 +19,14 @@ public interface IAudioBackend : IDisposable
     void Start();
     void SetOutputVolume(int value);
     void SetOutputMute(bool mute);
+    void ToggleInputMute();
 }
 public interface IAudioProvider : IWidgetProvider
 {
     AudioState State { get; }
     void SetVolume(int value);
     void ToggleMute();
+    void ToggleMicrophoneMute();
 }
 public sealed class AudioProvider : IAudioProvider
 {
@@ -38,5 +41,10 @@ public sealed class AudioProvider : IAudioProvider
     private void OnChanged(AudioState value) { if (disposed) return; Volatile.Write(ref state, value); Changed?.Invoke(); }
     public void SetVolume(int value) { ObjectDisposedException.ThrowIf(disposed, this); if (State.Output.Availability == Availability.Available) backend.SetOutputVolume(Math.Clamp(value, 0, 100)); }
     public void ToggleMute() { ObjectDisposedException.ThrowIf(disposed, this); if (State.Output.Availability == Availability.Available && State.Output.Muted is { } mute) backend.SetOutputMute(!mute); }
+    public void ToggleMicrophoneMute()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (State.Input.CanToggleMute) backend.ToggleInputMute();
+    }
     public void Dispose() { if (disposed) return; disposed = true; backend.Changed -= OnChanged; backend.Dispose(); Changed = null; }
 }

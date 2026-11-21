@@ -16,7 +16,7 @@ using DesktopWidgets.Core;
 
 namespace DesktopWidgets.WindowsTests;
 
-internal static class Program
+internal static partial class Program
 {
     private static int failures, count;
     private static string evidence = "";
@@ -28,6 +28,14 @@ internal static class Program
         Console.WriteLine($"Environment: {Environment.OSVersion}; .NET {Environment.Version}; x64={Environment.Is64BitProcess}");
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         DesktopWidgets.App.Program.LoadTheme(app);
+        if (args.Contains("--restore-tests"))
+        {
+            CheckWindowRestoration(); app.Shutdown(); return failures == 0 ? 0 : 1;
+        }
+        if (args.Contains("--picker-tests"))
+        {
+            CheckGroupedPicker(); CheckHierarchicalPicker(); app.Shutdown(); return failures == 0 ? 0 : 1;
+        }
         var data = Path.Combine(evidence, "data-" + Guid.NewGuid().ToString("N"));
         var backend = new TestBackend(); var provider = new AudioProvider(backend);
         using (var host = new AppHost(data, provider, diagnostics: true))
@@ -57,6 +65,7 @@ internal static class Program
                 var slider = Descendants<Slider>(audioWindow).First(); slider.Value = 37; Pump(); Assert(backend.LastVolume == 37);
                 Assert(host.Windows.All(w => Descendants<TextBlock>(w).Any(t => t.Text == "37%")));
             });
+            CheckMicrophone(host, backend);
             Check("editor adds removes orders aliases independent views through controls", () =>
             {
                 var id = host.Manager.Configuration.Bars[0].Id;
@@ -130,7 +139,10 @@ internal static class Program
                 config.X = -99999; config.Y = 99999; config.Monitor = "removed-monitor";
                 host.Windows.First(w => w.BarId == config.Id).Reposition(); Pump();
                 var areas = System.Windows.Forms.Screen.AllScreens.Select(s => s.WorkingArea);
-                Assert(areas.Any(a => config.X >= a.Left && config.X < a.Right && config.Y >= a.Top && config.Y < a.Bottom));
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(host.Windows.First(w => w.BarId == config.Id)).Handle;
+                Assert(GetWindowRect(hwnd, out var rect));
+                Assert(areas.Any(a => rect.Left >= a.Left && rect.Left < a.Right && rect.Top >= a.Top && rect.Top < a.Bottom));
+                Assert(config.X == -99999 && config.Y == 99999); // Recovery does not replace the preferred position.
             });
             Check("zero bars keeps actual NotifyIcon and can reopen", () =>
             {
@@ -254,33 +266,37 @@ internal static class Program
                 Assert(Named<TextBlock>(w, "Información sobre el estado del micrófono").ToolTip is string tip && tip.Contains("Teams/Discord"));
                 Capture(w, "ha-expanded.png");
             });
+            CheckNotifications(lightHost, ha, first, second, haData);
             Check("WPF HA searchable catalog selects only explicit light IDs", () =>
             {
-                var picker = new LightPickerWindow(lightHost) { ShowActivated = false, Opacity = 0, ShowInTaskbar = false }; picker.Show(); Pump();
+                var picker = new EntityPickerWindow(lightHost) { ShowActivated = false, Opacity = 0, ShowInTaskbar = false }; picker.Show(); Pump();
+                ExpandPicker(picker);
                 Assert(picker.SelectedIds.Count == 0 && Descendants<CheckBox>(picker).Count() == 2);
-                Named<TextBox>(picker, "Buscar luces").Text = "Sofá"; Pump(); Assert(Descendants<CheckBox>(picker).Count() == 1);
+                Named<TextBox>(picker, "Buscar entidades").Text = "Sofá"; Pump(); Assert(Descendants<CheckBox>(picker).Count() == 1);
                 Named<CheckBox>(picker, "light.sofa").IsChecked = true;
-                Named<TextBox>(picker, "Buscar luces").Text = "desk"; Pump(); Assert(Descendants<CheckBox>(picker).Count() == 1);
+                Named<TextBox>(picker, "Buscar entidades").Text = "desk"; Pump(); Assert(Descendants<CheckBox>(picker).Count() == 1);
                 Named<CheckBox>(picker, "light.desk").IsChecked = true; Assert(picker.SelectedIds.Count == 2);
                 Capture(picker, "ha-catalog.png"); picker.Close(); Pump();
             });
             Check("WPF HA editor adds both independent views aliases presentation order remap remove", () =>
             {
+                ha.SetEntity(new("light.remap", DateTimeOffset.UtcNow, true, "off", Details: new("Luz de remapeo", null, null, [])));
                 var editor = new EditorWindow(lightHost) { ShowActivated = false, Opacity = 0, ShowInTaskbar = false }; editor.Select(first.Id); editor.Show(); Pump();
-                ChooseInPicker(() => Click(editor, "Añadir luces individuales"), p => Named<CheckBox>(p, "light.sofa").IsChecked = true);
+                ChooseInPicker(() => Click(editor, "Añadir indicadores de Home Assistant"), p => Named<CheckBox>(p, "light.sofa").IsChecked = true);
                 Pump();
                 var list = Named<ListBox>(editor, "Vista compacta: módulos y orden"); list.SelectedIndex = list.Items.Count - 1;
                 Named<TextBox>(editor, "Vista compacta: alias de módulo").Text = "Salón";
                 Named<ComboBox>(editor, "Vista compacta: presentación").SelectedIndex = (int)WidgetPresentation.IconAndValue;
                 Named<ComboBox>(editor, "Vista compacta: clic izquierdo de luz").SelectedIndex = 1;
                 Click(editor, "Vista compacta: subir módulo");
-                ChooseInPicker(() => Click(editor, "Vista compacta: cambiar entidades"), p => Named<CheckBox>(p, "light.desk").IsChecked = true);
+                ChooseInPicker(() => Click(editor, "Vista compacta: cambiar entidades"), p => Named<CheckBox>(p, "light.remap").IsChecked = true);
                 Click(editor, "Guardar configuración de barras"); Pump();
                 var saved = lightHost.Manager.Configuration.Bars.First(b => b.Id == first.Id);
-                var selected = saved.Compact.Single(w => w.Alias == "Salón"); Assert(selected.Presentation == WidgetPresentation.IconAndValue && HomeAssistantWidgetSettings.GetLightId(selected) == "light.desk" && HomeAssistantWidgetSettings.CanToggleOnClick(selected));
-                Assert(saved.ExpandedWidgets.Last().Alias == "" && HomeAssistantWidgetSettings.GetLightId(saved.ExpandedWidgets.Last()) == "light.sofa" && selected.Id != saved.ExpandedWidgets.Last().Id);
+                var selected = saved.Compact.Single(w => w.Alias == "Salón"); Assert(selected.Presentation == WidgetPresentation.IconAndValue && HomeAssistantWidgetSettings.GetLightId(selected) == "light.remap" && HomeAssistantWidgetSettings.CanToggleOnClick(selected));
+                var expandedSofa = saved.ExpandedWidgets.Single(w => HomeAssistantWidgetSettings.GetLightId(w) == "light.sofa");
+                Assert(expandedSofa.Alias == "" && selected.Id != expandedSofa.Id);
                 list = Named<ListBox>(editor, "Vista compacta: módulos y orden"); list.SelectedIndex = saved.Compact.FindIndex(w => w.Alias == "Salón"); Click(editor, "Vista compacta: quitar módulo"); Click(editor, "Guardar configuración de barras"); Pump();
-                Assert(ha.State.Lights.Count == 2 && lightHost.Manager.Configuration.Bars.First(b => b.Id == first.Id).ExpandedWidgets.Count == 4);
+                Assert(ha.State.Lights.Count == 2 && lightHost.Manager.Configuration.Bars.First(b => b.Id == first.Id).ExpandedWidgets.Count == 3);
                 Capture(editor, "ha-editor.png"); editor.Close(); Pump();
             });
             Check("WPF HA config stores only URL and preserves credential and widget IDs after restart", () =>
@@ -288,7 +304,7 @@ internal static class Program
                 Assert(lightHost.ConfigureHomeAssistantAsync("http://127.0.0.1:8123/", "synthetic-wpf-config-token", true).GetAwaiter().GetResult());
                 var json = File.ReadAllText(Path.Combine(haData, "settings.json")); Assert(!json.Contains("synthetic-wpf-config-token") && !json.Contains("access_token"));
                 var loaded = new ConfigurationStore(Path.Combine(haData, "settings.json")).Load().Configuration;
-                Assert(loaded.Version == 2 && loaded.HomeAssistant.Enabled && loaded.Bars[0].Compact[1].Id == lightHost.Manager.Configuration.Bars[0].Compact[1].Id);
+                Assert(loaded.Version == AppConfiguration.CurrentVersion && loaded.HomeAssistant.Enabled && loaded.Bars[0].Compact[1].Id == lightHost.Manager.Configuration.Bars[0].Compact[1].Id);
                 Assert(new DpapiCredentialStore(haData).ReadToken(HomeAssistantAddress.Parse(loaded.HomeAssistant.ServerUrl)) == "synthetic-wpf-config-token");
             });
             Check("WPF HA connection form uses password field and saves through controls", () =>
@@ -302,8 +318,14 @@ internal static class Program
                 Assert(!File.ReadAllText(Path.Combine(haData, "settings.json")).Contains("synthetic-form-token"));
                 Capture(setup, "ha-connection.png"); setup.Close(); Pump();
             });
+            CheckDomesticEntities(lightHost, ha, first.Id, second.Id, haData);
         }
         Check("HA UI and host dispose release provider subscriptions", () => Assert(ha.Disposed && ha.SubscriberCount == 0));
+        CheckDomesticRestart(haData);
+        CheckAppliances();
+        CheckGroupedPicker();
+        CheckHierarchicalPicker();
+        CheckWindowRestoration();
         Check("application explicit exit terminates child process with zero bars", () =>
         {
             var childData = Path.Combine(evidence, "child-" + Guid.NewGuid().ToString("N"));
@@ -313,6 +335,8 @@ internal static class Program
             if (!child.WaitForExit(10_000)) { child.Kill(); throw new InvalidOperationException("Child failed to exit in 10 seconds"); }
             Console.WriteLine("CHILD " + child.StandardOutput.ReadToEnd() + child.StandardError.ReadToEnd()); Assert(child.ExitCode == 0);
         });
+        CheckSoundPlayback(app);
+        CheckPriorityPlayback(app);
         Console.WriteLine($"RESULT {count - failures}/{count} passed");
         app.Shutdown(); return failures == 0 ? 0 : 1;
     }
@@ -346,15 +370,43 @@ internal static class Program
         if (root is T value) yield return value;
         for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++) foreach (var child in Descendants<T>(VisualTreeHelper.GetChild(root, i))) yield return child;
     }
-    private static T Named<T>(Window window, string name) where T : DependencyObject => Descendants<T>(window).First(e => System.Windows.Automation.AutomationProperties.GetName(e) == name);
+    private static T Named<T>(Window window, string name) where T : DependencyObject
+    {
+        if (window is EntityPickerWindow picker && (typeof(T) == typeof(CheckBox) || typeof(T) == typeof(Expander)))
+        {
+            var list = Descendants<ListBox>(picker).Single();
+            var row = list.Items.OfType<EntityTreeRow>().FirstOrDefault(r => typeof(T) == typeof(CheckBox) ? r.Node.Entity?.Id == name : r.Node.Label == name);
+            if (row == null && typeof(T) == typeof(CheckBox))
+            {
+                Named<TextBox>(picker, "Buscar entidades").Text = name; Pump();
+                row = list.Items.OfType<EntityTreeRow>().FirstOrDefault(r => r.Node.Entity?.Id == name);
+            }
+            if (row != null) { list.ScrollIntoView(row); Pump(); }
+        }
+        return Descendants<T>(window).First(e => System.Windows.Automation.AutomationProperties.GetName(e) == name);
+    }
+    private static void ExpandPicker(EntityPickerWindow picker, string? prefix = null)
+    {
+        var list = Descendants<ListBox>(picker).Single();
+        for (var depth = 0; depth < 5; depth++)
+        {
+            var groups = list.Items.OfType<EntityTreeRow>().Where(row => !row.Node.IsEntity && !row.Expanded && (prefix == null || row.Node.Key.StartsWith(prefix, StringComparison.Ordinal))).ToArray();
+            if (groups.Length == 0) break;
+            foreach (var group in groups) group.Expanded = true;
+        }
+        Pump();
+    }
     private static void Click(Window window, string name) => Named<Button>(window, name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-    private static void ChooseInPicker(Action open, Action<LightPickerWindow> select)
+    private static void ChooseInPicker(Action open, Action<EntityPickerWindow> select)
     {
         Exception? error = null;
         Dispatcher.CurrentDispatcher.BeginInvoke(() =>
         {
-            var picker = Application.Current.Windows.OfType<LightPickerWindow>().Single();
-            try { select(picker); Click(picker, "Usar luces seleccionadas"); }
+            var picker = Application.Current.Windows.OfType<EntityPickerWindow>().Single();
+            try
+            {
+                ExpandPicker(picker); select(picker); Click(picker, "Usar entidades seleccionadas");
+            }
             catch (Exception ex) { error = ex; }
             finally { if (picker.IsVisible) picker.Close(); }
         }, DispatcherPriority.ApplicationIdle);
@@ -382,17 +434,25 @@ internal sealed class TestBackend : IAudioBackend
     public int StartCount, LastVolume = -1;
     public bool? LastMute;
     public bool Disposed;
-    private int volume = 42; private bool muted;
+    private int volume = 42; private bool muted, inputMuted;
+    public int InputToggles;
     public int SubscriberCount => Changed?.GetInvocationList().Length ?? 0;
     public void Start() => StartCount++;
-    public void Emit(int value, bool mute) { volume = value; muted = mute; Changed?.Invoke(new(new(Availability.Available, "Altavoces de prueba · nombre largo", value, mute), new(Availability.Available, "Micrófono de prueba", 100, false))); }
+    public void Emit(int value, bool mute, bool inputControl = true)
+    {
+        volume = value;
+        muted = mute;
+        Changed?.Invoke(new(new(Availability.Available, "Altavoces de prueba · nombre largo", value, mute),
+            new(Availability.Available, "Micrófono de prueba", 100, inputMuted, MuteControlSupported: inputControl)));
+    }
     public void EmitUnavailable() => Changed?.Invoke(new(EndpointState.Missing, new(Availability.Unknown, "Input")));
     public void SetOutputVolume(int value) { LastVolume = value; Emit(value, muted); }
     public void SetOutputMute(bool mute) { LastMute = mute; Emit(volume, mute); }
+    public void ToggleInputMute() { InputToggles++; inputMuted = !inputMuted; Emit(volume, muted); }
     public void Dispose() { Disposed = true; Changed = null; }
 }
 
-internal sealed class TestHomeAssistant : IHomeAssistantProvider
+internal sealed class TestHomeAssistant : IHomeAssistantProvider, IEntityEventSource
 {
     private readonly Dictionary<string, HomeAssistantLight> lights = new()
     {
@@ -400,7 +460,9 @@ internal sealed class TestHomeAssistant : IHomeAssistantProvider
         ["light.sofa"] = new("light.sofa", "Sofá", LightPowerState.On, null, false, DateTimeOffset.UtcNow)
     };
     private readonly Dictionary<string, LightOperation> operations = new();
+    private readonly Dictionary<string, EntityObservation> entities = new();
     public event Action? Changed;
+    public event Action<EntityFeed>? EntityFeedChanged;
     public int SubscriberCount => Changed?.GetInvocationList().Length ?? 0;
     public string Id => "homeassistant";
     public HomeAssistantConnectionState Connection = HomeAssistantConnectionState.Connected;
@@ -409,8 +471,29 @@ internal sealed class TestHomeAssistant : IHomeAssistantProvider
     public bool FailNext, Disposed;
     public void Start() => StartCount++;
     public System.Threading.Tasks.Task ConfigureAsync(HomeAssistantConnectionSettings settings, string? token, CancellationToken cancellationToken = default) => System.Threading.Tasks.Task.CompletedTask;
-    public void Emit() { State = new(Connection, new Dictionary<string, HomeAssistantLight>(lights), new Dictionary<string, LightOperation>(operations)); Changed?.Invoke(); }
-    public void Set(string id, LightPowerState power) { lights[id] = lights[id] with { Power = power, UpdatedAt = DateTimeOffset.UtcNow }; Emit(); }
+    public void Emit()
+    {
+        State = new(Connection, new Dictionary<string, HomeAssistantLight>(lights), new Dictionary<string, LightOperation>(operations))
+        { Entities = new Dictionary<string, EntityObservation>(entities), Registry = Registry };
+        Changed?.Invoke();
+    }
+    public void Set(string id, LightPowerState power)
+    {
+        var light = lights[id] = lights[id] with { Power = power, UpdatedAt = DateTimeOffset.UtcNow };
+        Emit();
+        EntityFeedChanged?.Invoke(new EntityUpdate(Observe(light)));
+    }
+    public void SetEntity(EntityObservation observation)
+    {
+        entities[observation.EntityId] = observation;
+        Emit();
+        EntityFeedChanged?.Invoke(new EntityUpdate(observation));
+    }
+    public EntityRegistryCatalog Registry { get; set; } = EntityRegistryCatalog.Empty;
+    public void Baseline() => EntityFeedChanged?.Invoke(new EntityBaseline(lights.Values.Select(Observe).Concat(entities.Values).ToArray()));
+    public void DisconnectFeed() => EntityFeedChanged?.Invoke(new EntityFeedDisconnected());
+    private static EntityObservation Observe(HomeAssistantLight light) =>
+        new(light.EntityId, light.UpdatedAt, light.Power is LightPowerState.On or LightPowerState.Off, light.Power.ToString().ToLowerInvariant());
     public System.Threading.Tasks.Task<LightActionResult> ToggleAsync(string entityId, CancellationToken cancellationToken = default) => SetPowerAsync(entityId, lights[entityId].Power != LightPowerState.On, cancellationToken);
     public System.Threading.Tasks.Task<LightActionResult> SetPowerAsync(string entityId, bool on, CancellationToken cancellationToken = default)
     {

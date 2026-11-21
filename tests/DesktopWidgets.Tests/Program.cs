@@ -9,7 +9,14 @@ void True(bool value) { if (!value) throw new Exception("Expected true"); }
 void Throws<T>(Action action) where T : Exception { try { action(); } catch (T) { return; } throw new Exception("Expected " + typeof(T).Name); }
 string PathForTest() => Path.Combine(root, Guid.NewGuid().ToString("N"), "settings.json");
 
-Test("default audio and explicit light selection", () => { Equal(2, BarTemplates.Create("Audio").Compact.Count); Equal(0, BarTemplates.Create("Luces").Compact.Count); Equal(3, WidgetCatalog.All.Count(w => w.ProviderId == "audio")); Equal(3, WidgetCatalog.All.Count(w => w.ProviderId == "homeassistant")); });
+Test("default audio and explicit Home Assistant selection", () =>
+{
+    Equal(2, BarTemplates.Create("Audio").Compact.Count);
+    Equal(0, BarTemplates.Create("Luces").Compact.Count);
+    Equal(3, WidgetCatalog.All.Count(w => w.ProviderId == "audio"));
+    True(new[] { WidgetCatalog.Light, WidgetCatalog.LightCount, WidgetCatalog.ConnectionStatus, WidgetCatalog.HomeEntity }
+        .All(WidgetCatalog.IsHomeAssistant));
+});
 Test("independent view instances", () => { var bar = BarTemplates.Create("Audio"); bar.Compact[0].Alias = "Salida"; Equal("", bar.ExpandedWidgets[0].Alias); True(bar.Compact[0].Id != bar.ExpandedWidgets[0].Id); });
 Test("configuration roundtrip preserves order alias geometry visibility", () =>
 {
@@ -64,7 +71,7 @@ Test("v1 migration preserves IDs lists positions and immutable rollback", () =>
     var original = AppConfiguration.Default(); original.Version = 1; var b = original.Bars[0]; b.X = -1500; b.Y = 125; b.Compact[0].Alias = "Mesa"; b.ExpandedWidgets.Reverse();
     var bytes = JsonSerializer.Serialize(original, ConfigurationJson.Options); File.WriteAllText(path, bytes);
     var store = new ConfigurationStore(path); var migrated = store.Load().Configuration;
-    Equal(2, migrated.Version); Equal(b.Id, migrated.Bars[0].Id); Equal(b.Compact[0].Id, migrated.Bars[0].Compact[0].Id); Equal(-1500d, migrated.Bars[0].X); Equal("Mesa", migrated.Bars[0].Compact[0].Alias); Equal(WidgetCatalog.Microphone, migrated.Bars[0].ExpandedWidgets[0].Type);
+    Equal(AppConfiguration.CurrentVersion, migrated.Version); Equal(b.Id, migrated.Bars[0].Id); Equal(b.Compact[0].Id, migrated.Bars[0].Compact[0].Id); Equal(-1500d, migrated.Bars[0].X); Equal("Mesa", migrated.Bars[0].Compact[0].Alias); Equal(WidgetCatalog.Microphone, migrated.Bars[0].ExpandedWidgets[0].Type);
     store.Save(migrated); store.Save(migrated);
     var backups = Directory.GetFiles(Path.GetDirectoryName(path)!, "*.v1-*.bak"); Equal(1, backups.Length); Equal(bytes, File.ReadAllText(backups[0]));
 });
@@ -94,6 +101,298 @@ Test("HA malformed selected IDs and unknown disconnected state stay honest", () 
     Equal(LightPowerState.Unknown, view.Power); True(!view.CanControl); True(HomeAssistantPresentation.LightTooltip(state, lightWidget).Contains("Escritorio"));
 });
 
+Test("microphone input action preserves output and waits for confirmed state", () =>
+{
+    using var backend = new FakeAudio();
+    using var provider = new AudioProvider(backend);
+    backend.Emit(55, false);
+    provider.ToggleMicrophoneMute();
+    Equal(1, backend.InputToggles);
+    Equal(false, provider.State.Input.Muted);
+    Equal(null, backend.LastMute);
+    backend.EmitInput(new(Availability.Available, "Input", Muted: true, MuteControlSupported: false));
+    provider.ToggleMicrophoneMute();
+    Equal(1, backend.InputToggles);
+    Equal(true, provider.State.Input.Muted);
+    backend.EmitMissing();
+    provider.ToggleMicrophoneMute();
+    Equal(1, backend.InputToggles);
+});
+
+Test("v2 upgrades atomically with no rules and a byte-identical rollback", () =>
+{
+    var path = PathForTest();
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    const string legacy = """
+        {
+          "Version": 2,
+          "HomeAssistant": { "ServerUrl": "http://localhost:8123/", "Enabled": true },
+          "Bars": [{ "Id": "F310A072-85AA-4C3C-A002-829FB46C3856", "Name": "Luces", "X": -220, "Y": 340,
+                     "Compact": [{ "Id": "0CF884F2-C199-466B-8063-8B343060A4F5", "Type": "HomeAssistant.Light",
+                                   "Alias": "Entrada", "Presentation": "IconOnly", "Settings": { "entity_id": "light.desk", "click_action": "toggle" } }] }]
+        }
+        """;
+    File.WriteAllText(path, legacy);
+    var store = new ConfigurationStore(path);
+    var configuration = store.Load().Configuration;
+    Equal(AppConfiguration.CurrentVersion, configuration.Version);
+    Equal(0, configuration.NotificationRules.Count);
+    Equal("http://localhost:8123/", configuration.HomeAssistant.ServerUrl);
+    Equal(-220d, configuration.Bars.Single().X);
+    var widget = configuration.Bars.Single().Compact.Single();
+    Equal(Guid.Parse("0CF884F2-C199-466B-8063-8B343060A4F5"), widget.Id);
+    Equal("Entrada", widget.Alias);
+    True(HomeAssistantWidgetSettings.CanToggleOnClick(widget));
+
+    var rule = new NotificationRule
+    {
+        EntityId = "light.desk", Trigger = EntityTrigger.Enter, To = "on",
+        Sound = new(NotificationSound.Custom, 28, @"C:\synthetic\chime.mp3"),
+        Blink = new(700, 400, "#123456"), CooldownSeconds = 22
+    };
+    configuration.NotificationsEnabled = false;
+    configuration.NotificationRules = [rule];
+    store.Save(configuration);
+    store.Save(configuration);
+    var loaded = store.Load().Configuration;
+    Equal(false, loaded.NotificationsEnabled);
+    Equal(rule, loaded.NotificationRules.Single());
+    Equal(legacy, File.ReadAllText(Directory.GetFiles(Path.GetDirectoryName(path)!, "settings.json.v2-*.bak").Single()));
+    Equal(0, Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp-*").Length);
+});
+
+Test("rule normalization bounds persisted controls and deduplicates identical conditions", () =>
+{
+    var config = new AppConfiguration
+    {
+        NotificationRules =
+        [
+            new() { EntityId = "light.desk", Sound = new((NotificationSound)90, 183), Blink = new(-1, 40, "invalid"), CooldownSeconds = -5 },
+            new() { EntityId = "light.desk", Enabled = false },
+            new() { EntityId = " " },
+            null!
+        ]
+    };
+    config.Normalize();
+    var normalized = config.NotificationRules.Single();
+    Equal(NotificationSound.Off, normalized.Sound.Source);
+    Equal(100, normalized.Sound.Volume);
+    Equal(1, normalized.CooldownSeconds);
+    Equal(new BlinkEffect(500, 400), normalized.Blink);
+});
+
+Test("event rules match transition enter and leave on a non-light domain", () =>
+{
+    var time = DateTimeOffset.UnixEpoch;
+    foreach (var (trigger, from, to) in new[]
+    {
+        (EntityTrigger.Transition, null, null), (EntityTrigger.Transition, "idle", "playing"),
+        (EntityTrigger.Enter, null, "playing"), (EntityTrigger.Leave, "idle", null),
+    })
+    {
+        var rule = new NotificationRule { EntityId = "media_player.test", Trigger = trigger, From = from, To = to, Blink = new() };
+        var engine = new EntityEventEngine();
+        engine.ReplaceRules([rule], true);
+        Equal(0, engine.Process(new EntityUpdate(new(rule.EntityId, time, true, "playing"))).Count);
+        Equal(0, engine.Process(new EntityBaseline([new(rule.EntityId, time, true, "idle")])).Count);
+        Equal(0, engine.Process(new EntityUpdate(new(rule.EntityId, time.AddSeconds(1), true, "idle"))).Count);
+        Equal(rule, engine.Process(new EntityUpdate(new(rule.EntityId, time.AddSeconds(2), true, "playing"))).Single());
+    }
+});
+
+Test("nonfunctional state changes only match explicit availability rules", () =>
+{
+    var time = DateTimeOffset.UnixEpoch;
+    const string id = "light.desk";
+    var rule = new NotificationRule { EntityId = id, Blink = new() };
+    var clock = new ManualClock();
+    var engine = new EntityEventEngine(clock);
+    engine.ReplaceRules([rule], true);
+    engine.Process(new EntityBaseline([new(id, time, true, "on")]));
+    Equal(0, engine.Process(new EntityUpdate(new(id, time.AddSeconds(1), true, "unknown"))).Count);
+    Equal(0, engine.Process(new EntityUpdate(new(id, time.AddSeconds(2), true, "off"))).Count);
+    var lost = rule with { Trigger = EntityTrigger.AvailabilityLost };
+    engine.ReplaceRules([lost], true);
+    Equal(lost, engine.Process(new EntityUpdate(new(id, time.AddSeconds(3), false, "unavailable"))).Single());
+    Equal(0, engine.Process(new EntityUpdate(new(id, time.AddSeconds(4), false, "unknown"))).Count);
+    var restored = rule with { Trigger = EntityTrigger.AvailabilityRestored };
+    engine.ReplaceRules([restored], true);
+    clock.Advance(6);
+    Equal(restored, engine.Process(new EntityUpdate(new(id, time.AddSeconds(5), true, "on"))).Single());
+});
+
+Test("reconnect and duplicates stay silent and cooldown tracks intervening states", () =>
+{
+    var clock = new ManualClock();
+    var engine = new EntityEventEngine(clock);
+    var time = DateTimeOffset.UnixEpoch;
+    const string id = "light.desk";
+    var rule = new NotificationRule { EntityId = id, Blink = new(), CooldownSeconds = 5 };
+    EntityObservation State(int second, string value) => new(id, time.AddSeconds(second), true, value);
+    engine.ReplaceRules([rule, rule], true);
+    Equal(0, engine.Process(new EntityBaseline([State(0, "off")])).Count);
+    Equal(rule, engine.Process(new EntityUpdate(State(1, "on"))).Single());
+    Equal(0, engine.Process(new EntityUpdate(State(1, "on"))).Count);
+    Equal(0, engine.Process(new EntityUpdate(State(2, "off"))).Count);
+    clock.Advance(5);
+    Equal(0, engine.Process(new EntityUpdate(State(1, "on"))).Count);
+    Equal(0, engine.Process(new EntityUpdate(State(3, "off"))).Count);
+    Equal(rule, engine.Process(new EntityUpdate(State(4, "on"))).Single());
+    Equal(0, engine.Process(new EntityFeedDisconnected()).Count);
+    Equal(0, engine.Process(new EntityUpdate(State(5, "off"))).Count);
+    Equal(0, engine.Process(new EntityBaseline([State(6, "off")])).Count);
+    Equal(0, engine.Process(new EntityUpdate(State(5, "on"))).Count);
+    Equal(0, engine.Process(new EntityUpdate(State(7, "on"))).Count);
+    clock.Advance(5);
+    Equal(rule, engine.Process(new EntityUpdate(State(8, "off"))).Single());
+    engine.ReplaceRules([rule], false);
+    clock.Advance(5);
+    Equal(0, engine.Process(new EntityUpdate(State(9, "on"))).Count);
+});
+
+Test("point occurrences use identity and type even when consecutive types repeat", () =>
+{
+    var time = DateTimeOffset.UnixEpoch;
+    const string id = "event.door";
+    var rule = new NotificationRule { EntityId = id, Trigger = EntityTrigger.Occurrence, OccurrenceType = "press", Blink = new(), CooldownSeconds = 1 };
+    var clock = new ManualClock();
+    var engine = new EntityEventEngine(clock);
+    EntityObservation Point(int at, int fired, string type = "press") => new(id, time.AddSeconds(at), true, Occurrence: new(time.AddSeconds(fired), type));
+    engine.ReplaceRules([rule], true);
+    Equal(0, engine.Process(new EntityBaseline([Point(0, 0)])).Count);
+    Equal(0, engine.Process(new EntityUpdate(Point(1, 0))).Count);
+    Equal(rule, engine.Process(new EntityUpdate(Point(2, 2))).Single());
+    clock.Advance(1);
+    Equal(0, engine.Process(new EntityUpdate(Point(3, 3, "hold"))).Count);
+    Equal(rule, engine.Process(new EntityUpdate(Point(4, 4))).Single());
+    clock.Advance(1);
+    Equal(0, engine.Process(new EntityUpdate(new(id, time.AddSeconds(5), false))).Count);
+    Equal(0, engine.Process(new EntityUpdate(Point(6, 4))).Count);
+    Equal(rule, engine.Process(new EntityUpdate(Point(7, 7))).Single());
+    engine.Process(new EntityFeedDisconnected());
+    Equal(0, engine.Process(new EntityBaseline([Point(9, 8)])).Count);
+    clock.Advance(1);
+    Equal(0, engine.Process(new EntityUpdate(Point(10, 8))).Count);
+    Equal(rule, engine.Process(new EntityUpdate(Point(11, 11))).Single());
+});
+
+Test("entity catalog searches friendly names and IDs and scopes the supported domains", () =>
+{
+    var now = DateTimeOffset.UtcNow;
+    var state = HomeAssistantViewState.Empty with { Entities = new Dictionary<string, EntityObservation>
+    {
+        ["binary_sensor.sample_contact"] = new("binary_sensor.sample_contact", now, true, "off", Details: new("Entrada de prueba", "door", now, [])),
+        ["alarm_control_panel.sample_panel"] = new("alarm_control_panel.sample_panel", now, false, "unavailable"),
+        ["switch.sample_other"] = new("switch.sample_other", now, true, "25")
+    } };
+    Equal("binary_sensor.sample_contact", HomeEntityCatalog.Search(state, [], [EntityDomain.BinarySensor], "entrada").Single().Id);
+    Equal("Entrada de prueba · binary_sensor.sample_contact", HomeEntityCatalog.Search(state, [], [EntityDomain.BinarySensor], "sample_contact").Single().Label);
+    Equal(0, HomeEntityCatalog.Search(state, [], [EntityDomain.Alarm], "entrada").Count);
+    Equal(3, HomeEntityCatalog.Search(state, ["event.saved", "button.invalid", "event.bad/path"], Enum.GetValues<EntityDomain>(), "").Count);
+});
+
+Test("alarm presentation distinguishes all alarm modes, trigger, unknown and offline", () =>
+{
+    const string id = "alarm_control_panel.sample_panel";
+    var now = DateTimeOffset.UtcNow;
+    var widget = new WidgetInstance { Type = WidgetCatalog.HomeEntity, Settings = new() { ["entity_id"] = id } };
+    var states = new Dictionary<string, EntityObservation>();
+    var view = HomeAssistantViewState.Empty with { Connection = HomeAssistantConnectionState.Connected, Entities = states };
+    var supported = EntityPresentation.KnownStates(EntityDomain.Alarm, null);
+    Equal(10, supported.Count);
+    foreach (var choice in supported)
+    {
+        states[id] = new(id, now, true, choice.Value);
+        var display = EntityPresentation.Describe(view, widget);
+        Equal(choice.Label, display.State);
+        Equal(choice.Value == "triggered" ? EntityIcon.Alarm : EntityIcon.Shield, display.Icon);
+    }
+    states[id] = new(id, now, false, "unknown");
+    Equal("Estado desconocido", EntityPresentation.Describe(view, widget).State);
+    states[id] = new(id, now, false, "unavailable");
+    Equal("No disponible", EntityPresentation.Describe(view, widget).State);
+    states[id] = new(id, now, true, "disarmed");
+    Equal(EntityIcon.Unknown, EntityPresentation.Describe(view with { Connection = HomeAssistantConnectionState.Reconnecting }, widget).Icon);
+});
+
+Test("binary and event presentation uses class and the right timestamps", () =>
+{
+    var now = DateTimeOffset.UtcNow;
+    var states = new Dictionary<string, EntityObservation>();
+    var view = HomeAssistantViewState.Empty with { Connection = HomeAssistantConnectionState.Connected, Entities = states };
+    var widget = new WidgetInstance { Type = WidgetCatalog.HomeEntity, Settings = new() { ["entity_id"] = "binary_sensor.contact" } };
+    widget.Settings[EntityPresentation.InactiveColorSetting] = "#11AB22";
+    var door = new EntityObservation("binary_sensor.contact", now, true, "off", Details: new("Entrada", "door", now.AddMinutes(-135), []));
+    states[door.EntityId] = door;
+    var display = EntityPresentation.Describe(view, widget);
+    Equal("Cerrada", display.State); Equal(EntityIcon.DoorClosed, display.Icon); Equal("#11AB22", display.Color);
+    True(display.Tooltip(door.EntityId, now).Contains("hace 2 h 15 min"));
+    states[door.EntityId] = door with { Value = "on" };
+    Equal(EntityIcon.DoorOpen, EntityPresentation.Describe(view, widget).Icon);
+    states[door.EntityId] = door with { Value = "on", Details = door.Details! with { DeviceClass = "lock", ChangedAt = null } };
+    display = EntityPresentation.Describe(view, widget);
+    Equal("Desbloqueado", display.State); True(display.Tooltip(door.EntityId, now).Contains("Fecha desconocida"));
+    const string bell = "event.sample_bell";
+    widget.Settings["entity_id"] = bell;
+    states[bell] = new(bell, now, true, Occurrence: new(now.AddMinutes(-10), "ring"), Details: new("Avisador", "doorbell", now.AddMinutes(1), ["ring"]));
+    var tooltip = EntityPresentation.Describe(view, widget).Tooltip(bell, now);
+    True(tooltip.Contains("Última llamada (ring)") && tooltip.Contains("hace 10 min") && tooltip.Contains("Tiempo transcurrido desconocido"));
+});
+
+Test("door conditions have independent effects and cooldowns and resume after availability loss", () =>
+{
+    const string id = "binary_sensor.sample_contact";
+    var time = DateTimeOffset.UnixEpoch;
+    var clock = new ManualClock();
+    var engine = new EntityEventEngine(clock);
+    var open = new NotificationRule { EntityId = id, Trigger = EntityTrigger.Enter, To = "on", Sound = new(NotificationSound.Notice) };
+    var close = open with { To = "off", Sound = new(NotificationSound.Off), Blink = new() };
+    var lost = open with { Trigger = EntityTrigger.AvailabilityLost, To = null };
+    var restored = lost with { Trigger = EntityTrigger.AvailabilityRestored };
+    var both = open with { Trigger = EntityTrigger.Transition, From = "off", To = "on" };
+    engine.ReplaceRules([open, close, lost, restored, both], true);
+    IReadOnlyList<NotificationRule> Update(int t, string value) => engine.Process(new EntityUpdate(new(id, time.AddSeconds(t), value != "unavailable", value)));
+    Equal(0, engine.Process(new EntityBaseline([new(id, time, true, "off")])).Count);
+    True(Update(1, "on").SequenceEqual([open, both]));
+    Equal(close, Update(2, "off").Single());
+    Equal(0, Update(3, "on").Count);
+    Equal(lost, Update(4, "unavailable").Single());
+    Equal(restored, Update(5, "on").Single());
+    clock.Advance(5);
+    Equal(close, Update(6, "off").Single());
+    engine.ReplaceRules([open, close], false);
+    Equal(0, Update(7, "on").Count);
+});
+
+Test("V3 profile rolls back byte-for-byte and V4 saves separate alarm and door rules", () =>
+{
+    var path = PathForTest();
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    const string previous = """
+        {"Version":3,"HomeAssistant":{"Enabled":true,"ServerUrl":"http://127.0.0.1:8123/"},"NotificationsEnabled":false,
+         "Bars":[{"Name":"Fixture","Compact":[{"Type":"HomeAssistant.Light","Settings":{"entity_id":"light.fake","click_action":"toggle"}}]}],
+         "NotificationRules":[{"EntityId":"light.fake","Trigger":"Enter","To":"on","Sound":{"Source":"Soft","Volume":22}}]}
+        """;
+    File.WriteAllText(path, previous);
+    var store = new ConfigurationStore(path);
+    var config = store.Load().Configuration;
+    Equal(AppConfiguration.CurrentVersion, config.Version); Equal(false, config.NotificationsEnabled);
+    Equal(NotificationPriority.Informational, config.NotificationRules.Single().Priority);
+    var widget = config.Bars.Single().Compact.Single();
+    True(HomeAssistantWidgetSettings.CanToggleOnClick(widget));
+    var door = new NotificationRule { EntityId = "binary_sensor.test", Trigger = EntityTrigger.Enter, To = "on", Blink = new() };
+    var panel = new NotificationRule { EntityId = "alarm_control_panel.test", Trigger = EntityTrigger.Transition, From = "pending", To = "triggered", Priority = NotificationPriority.Critical, Sound = new(NotificationSound.Alert) };
+    config.NotificationRules.AddRange([door, door with { To = "off" }, panel, door]);
+    store.Save(config);
+    var loaded = store.Load().Configuration;
+    Equal(widget.Id, loaded.Bars.Single().Compact.Single().Id);
+    Equal(4, loaded.NotificationRules.Count); Equal(panel, loaded.NotificationRules.Last());
+    Equal(previous, File.ReadAllText(Directory.GetFiles(Path.GetDirectoryName(path)!, "settings.json.v3-*.bak").Single()));
+});
+
+DeviceTests.Register(Test, PathForTest);
+UxFixTests.Register(Test, PathForTest);
+HierarchyTests.Register(Test);
 var failed = 0;
 foreach (var (name, action) in tests)
 {
@@ -124,7 +423,18 @@ sealed class FakeAudio : IAudioBackend
     public void Start() => StartCount++;
     public void Emit(int volume, bool mute) => Changed?.Invoke(new(new(Availability.Available, "Output", volume, mute), new(Availability.Available, "Input", 100, false)));
     public void EmitMissing() => Changed?.Invoke(new(EndpointState.Missing, new(Availability.Unknown, "Unknown")));
+    public void EmitInput(EndpointState input) => Changed?.Invoke(new(new(Availability.Available, "Output", 55, false), input));
     public void SetOutputVolume(int value) => LastVolume = value;
     public void SetOutputMute(bool mute) => LastMute = mute;
+    public int InputToggles;
+    public void ToggleInputMute() => InputToggles++;
     public void Dispose() { Disposed = true; Changed = null; }
+}
+
+sealed class ManualClock : TimeProvider
+{
+    private long seconds;
+    public override long TimestampFrequency => 1;
+    public override long GetTimestamp() => seconds;
+    public void Advance(long value) => seconds += value;
 }

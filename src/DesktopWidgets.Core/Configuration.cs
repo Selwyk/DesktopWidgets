@@ -27,16 +27,20 @@ public sealed class BarConfiguration
     public double? X { get; set; }
     public double? Y { get; set; }
     public string Monitor { get; set; } = "";
+    public MonitorPlacement? PlacementAnchor { get; set; }
     public List<WidgetInstance> Compact { get; set; } = [];
     public List<WidgetInstance> ExpandedWidgets { get; set; } = [];
     public BarConfiguration Clone() => JsonSerializer.Deserialize<BarConfiguration>(JsonSerializer.Serialize(this, ConfigurationJson.Options), ConfigurationJson.Options)!;
 }
 public sealed class AppConfiguration
 {
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 6;
     public int Version { get; set; } = CurrentVersion;
     public List<BarConfiguration> Bars { get; set; } = [];
     public HomeAssistantConnectionSettings HomeAssistant { get; set; } = new();
+    public bool NotificationsEnabled { get; set; } = true;
+    public List<NotificationRule> NotificationRules { get; set; } = [];
+    public List<HomeDeviceProfile> HomeDevices { get; set; } = [];
     public static AppConfiguration Default() => new() { Bars = [BarTemplates.Create("Audio")] };
 
     public void Normalize()
@@ -44,6 +48,12 @@ public sealed class AppConfiguration
         Bars ??= [];
         HomeAssistant ??= new();
         HomeAssistant.ServerUrl = Clean(HomeAssistant.ServerUrl, "", 2048);
+        NotificationRules = (NotificationRules ?? []).OfType<NotificationRule>().Select(rule => rule.Normalize())
+            .Where(rule => rule.EntityId.Length > 0).DistinctBy(rule => rule.Condition)
+            .Take(NotificationRule.MaxRules).ToList();
+        HomeDevices = (HomeDevices ?? []).OfType<HomeDeviceProfile>().Select(profile => profile.Normalize())
+            .Where(profile => profile != null).OfType<HomeDeviceProfile>().DistinctBy(profile => profile.EntityId, StringComparer.Ordinal)
+            .Take(HomeDeviceProfile.MaxProfiles).ToList();
         if (Bars.Count > 100) throw new InvalidDataException("Demasiadas barras (máximo 100).");
         var ids = new HashSet<Guid>();
         foreach (var bar in Bars)
@@ -56,6 +66,7 @@ public sealed class AppConfiguration
             if (!Enum.IsDefined(bar.Scale)) bar.Scale = UiScale.Small;
             if (bar.X is { } x && (!double.IsFinite(x) || Math.Abs(x) > 1_000_000)) bar.X = null;
             if (bar.Y is { } y && (!double.IsFinite(y) || Math.Abs(y) > 1_000_000)) bar.Y = null;
+            if (bar.PlacementAnchor is { } anchor && !anchor.IsValid) bar.PlacementAnchor = null;
             bar.Compact = NormalizeWidgets(bar.Compact);
             bar.ExpandedWidgets = NormalizeWidgets(bar.ExpandedWidgets);
         }
@@ -92,16 +103,18 @@ public static class WidgetCatalog
 {
     public const string Volume = "audio.output.volume", Device = "audio.output.device", Microphone = "audio.input.mute";
     public const string Light = "HomeAssistant.Light", LightCount = "HomeAssistant.LightCount", ConnectionStatus = "HomeAssistant.ConnectionStatus";
+    public const string HomeEntity = "HomeAssistant.Entity";
     public static readonly IReadOnlyList<WidgetDefinition> All = [
         new(Volume, "Volumen de salida", "audio", "Volumen maestro y mute del endpoint predeterminado"),
         new(Device, "Dispositivo de salida", "audio", "Nombre del dispositivo multimedia predeterminado"),
         new(Microphone, "Micrófono (endpoint)", "audio", "Mute del endpoint; no representa Teams/Discord ni actividad"),
         new(Light, "Luz individual", "homeassistant", "Entidad light.* de Home Assistant"),
         new(LightCount, "Contador de luces", "homeassistant", "Encendidas respecto al conjunto elegido"),
-        new(ConnectionStatus, "Conexión Home Assistant", "homeassistant", "Estado de la conexión compartida")];
+        new(ConnectionStatus, "Conexión Home Assistant", "homeassistant", "Estado de la conexión compartida"),
+        new(HomeEntity, "Entidad de solo lectura", "homeassistant", "Sensor, alarma, evento o reproductor de Home Assistant")];
     public static WidgetDefinition? Find(string type) => All.FirstOrDefault(x => x.Type == type);
     public static bool IsHomeAssistant(string type) => Find(type)?.ProviderId == "homeassistant";
-    public static WidgetPresentation ResolvePresentation(WidgetInstance widget) => widget.Presentation != WidgetPresentation.Auto ? widget.Presentation : widget.Type == Light ? WidgetPresentation.IconOnly : WidgetPresentation.IconAndValue;
+    public static WidgetPresentation ResolvePresentation(WidgetInstance widget) => widget.Presentation != WidgetPresentation.Auto ? widget.Presentation : widget.Type is Light or HomeEntity ? WidgetPresentation.IconOnly : WidgetPresentation.IconAndValue;
 }
 public static class BarTemplates
 {

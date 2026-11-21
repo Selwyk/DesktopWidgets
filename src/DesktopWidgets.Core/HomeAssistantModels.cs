@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Immutable;
 using System.Text.Json;
 
 namespace DesktopWidgets.Core;
@@ -14,6 +15,8 @@ public sealed record HomeAssistantLight(string EntityId, string Name, LightPower
 public sealed record LightOperation(bool Pending, string? Error = null);
 public sealed record HomeAssistantViewState(HomeAssistantConnectionState Connection, IReadOnlyDictionary<string, HomeAssistantLight> Lights, IReadOnlyDictionary<string, LightOperation> Operations, string? Error = null)
 {
+    public IReadOnlyDictionary<string, EntityObservation> Entities { get; init; } = ImmutableDictionary<string, EntityObservation>.Empty;
+    public EntityRegistryCatalog Registry { get; init; } = EntityRegistryCatalog.Empty;
     public static HomeAssistantViewState Empty { get; } = new(HomeAssistantConnectionState.Unconfigured, new ReadOnlyDictionary<string, HomeAssistantLight>(new Dictionary<string, HomeAssistantLight>()), new ReadOnlyDictionary<string, LightOperation>(new Dictionary<string, LightOperation>()));
 }
 public sealed record LightActionResult(bool Success, string? Error = null);
@@ -50,11 +53,27 @@ public static class HomeAssistantAddress
 public static class HomeAssistantContract
 {
     public static bool IsLight(string? id) => id is { Length: > 6 and <= 255 } && id.StartsWith("light.", StringComparison.Ordinal) && id.AsSpan(6).IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyz0123456789_".AsSpan()) < 0;
+    public static bool IsEntity(string? id)
+    {
+        if (id is not { Length: >= 3 and <= 255 }) return false;
+        var separator = id.IndexOf('.');
+        const string characters = "abcdefghijklmnopqrstuvwxyz0123456789_";
+        return separator > 0 && separator < id.Length - 1
+            && id.AsSpan(0, separator).IndexOfAnyExcept(characters) < 0
+            && id.AsSpan(separator + 1).IndexOfAnyExcept(characters) < 0;
+    }
 }
 public static class HomeAssistantWidgetSettings
 {
     public const string EntityId = "entity_id", EntityIds = "entity_ids", ClickAction = "click_action";
     public static string? GetLightId(WidgetInstance widget) => widget.Settings.TryGetValue(EntityId, out var id) && HomeAssistantContract.IsLight(id) ? id : null;
+    public static string? GetIndicatorId(WidgetInstance widget) => widget.Type switch
+    {
+        WidgetCatalog.Light => GetLightId(widget),
+        WidgetCatalog.HomeEntity when widget.Settings.TryGetValue(EntityId, out var id)
+            && HomeEntityCatalog.Domain(id) is not (null or EntityDomain.Light) => id,
+        _ => null
+    };
     public static bool CanToggleOnClick(WidgetInstance widget) => widget.Settings.GetValueOrDefault(ClickAction) == "toggle";
     public static IReadOnlyList<string> GetLightIds(WidgetInstance widget)
     {

@@ -10,9 +10,10 @@ public sealed partial class BarWindow : Window, IBarWindow
     private readonly AppHost host;
     private readonly List<Action<AudioState>> updates = [];
     private readonly List<Action<HomeAssistantViewState>> homeAssistantUpdates = [];
+    private readonly List<Action> notificationUpdates = [];
     private readonly DispatcherTimer highlight;
     private int queued;
-    private bool closing, placing;
+    private bool closing, placing, dragging, repositionQueued;
     private HwndSource? source;
     private Border frame = null!;
     public Guid BarId { get; }
@@ -30,20 +31,25 @@ public sealed partial class BarWindow : Window, IBarWindow
         highlight.Tick += StopHighlight;
         host.Audio.Changed += OnAudio;
         host.HomeAssistant.Changed += OnAudio;
+        host.Notifications.BlinkChanged += UpdateNotificationHighlights;
         SourceInitialized += (_, _) =>
         {
             NativePlacement.Round(this);
             source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
             source?.AddHook(WindowMessage);
+            placing = true;
+            try { NativePlacement.Prepare(this, Config); }
+            finally { placing = false; }
         };
         Loaded += (_, _) => Reposition();
-        SizeChanged += (_, _) => Reposition();
-        LocationChanged += (_, _) => { if (IsLoaded && !placing) { NativePlacement.Capture(this, Config); host.ScheduleSave(); } };
+        ContentRendered += (_, _) => Reposition();
+        SizeChanged += (_, _) => QueueReposition();
         Closed += (_, _) =>
         {
             closing = true; highlight.Stop(); highlight.Tick -= StopHighlight;
             host.Audio.Changed -= OnAudio; updates.Clear();
             host.HomeAssistant.Changed -= OnAudio; homeAssistantUpdates.Clear();
+            host.Notifications.BlinkChanged -= UpdateNotificationHighlights; notificationUpdates.Clear();
             source?.RemoveHook(WindowMessage); source = null;
             barClosed?.Invoke(BarId); barClosed = null;
         };
@@ -52,14 +58,24 @@ public sealed partial class BarWindow : Window, IBarWindow
     }
     private nint WindowMessage(nint hwnd, int message, nint wp, nint lp, ref bool handled)
     {
-        if (message is 0x02E0 or 0x007E) Dispatcher.BeginInvoke(Reposition, DispatcherPriority.Loaded);
+        if (message is 0x02E0 or 0x007E || (message == 0x001A && wp == 0x002F)) QueueReposition();
         return 0;
+    }
+    private void QueueReposition()
+    {
+        if (closing || placing || repositionQueued) return;
+        repositionQueued = true;
+        Dispatcher.BeginInvoke(() => { repositionQueued = false; Reposition(); }, DispatcherPriority.Loaded);
     }
     public void Reposition()
     {
-        if (!IsLoaded || closing || placing) return;
+        if (!IsLoaded || closing || placing || dragging) return;
         placing = true;
-        try { NativePlacement.Apply(this, Config); }
+        try
+        {
+            NativePlacement.Apply(this, Config);
+            if (Config.X == null || Config.Y == null) { NativePlacement.Capture(this, Config); host.ScheduleSave(); }
+        }
         finally { placing = false; }
     }
     public void FocusBar()
@@ -75,9 +91,9 @@ public sealed partial class BarWindow : Window, IBarWindow
     {
         if (closing) return;
         var config = Config;
-        Title = config.Name + " — Desktop Widgets"; Topmost = config.AlwaysOnTop;
+        Title = config.Name + " — Desktop Widgets"; NativePlacement.SetTopmost(this, config.AlwaysOnTop);
         AutomationProperties.SetName(this, Title);
-        updates.Clear(); homeAssistantUpdates.Clear();
+        updates.Clear(); homeAssistantUpdates.Clear(); notificationUpdates.Clear();
         var vertical = config.Orientation == BarOrientation.Vertical;
         var hasAudio = config.Compact.Any(w => !WidgetCatalog.IsHomeAssistant(w.Type));
         var stack = new StackPanel { MinWidth = config.Expanded ? 292 : vertical ? (hasAudio ? 112 : 84) : (hasAudio ? 260 : 0) };
@@ -88,8 +104,11 @@ public sealed partial class BarWindow : Window, IBarWindow
         {
             if (e.LeftButton == MouseButtonState.Pressed)
             {
+                dragging = true;
                 try { DragMove(); } catch (InvalidOperationException) { return; }
+                finally { dragging = false; }
                 NativePlacement.Capture(this, Config); host.ScheduleSave(); e.Handled = true;
+                QueueReposition();
             }
         };
         DockPanel.SetDock(grip, Dock.Left); header.Children.Add(grip);
@@ -122,7 +141,8 @@ public sealed partial class BarWindow : Window, IBarWindow
         Content = frame;
         foreach (var update in updates) update(host.Audio.State);
         foreach (var update in homeAssistantUpdates) update(host.HomeAssistant.State);
-        Dispatcher.BeginInvoke(Reposition, DispatcherPriority.Loaded);
+        UpdateNotificationHighlights();
+        QueueReposition();
     }
     private FrameworkElement Empty() => Button("Sin módulos · editar", "Editar contenidos de esta barra", () => host.ShowEditor(BarId));
     private FrameworkElement CompactWidget(WidgetInstance widget)
@@ -138,7 +158,14 @@ public sealed partial class BarWindow : Window, IBarWindow
         if (presentation == WidgetPresentation.IconOnly) icon.Margin = new Thickness(0);
         panel.Children.Add(icon);
         panel.Children.Add(text);
-        var button = Button(panel, definition?.Name ?? "Módulo no disponible", () => { if (widget.Type == WidgetCatalog.Volume) host.Audio.ToggleMute(); else ToggleExpanded(); });
+        var action = widget.Type switch
+        {
+            WidgetCatalog.Volume => (Action)host.Audio.ToggleMute,
+            WidgetCatalog.Microphone => host.Audio.ToggleMicrophoneMute,
+            _ => ToggleExpanded
+        };
+        var button = Button(panel, definition?.Name ?? "Módulo no disponible", action);
+        if (widget.Type == WidgetCatalog.Microphone) ToolTipService.SetShowOnDisabled(button, true);
         button.Margin = new Thickness(1, 0, 1, 0); button.Padding = new Thickness(5, 3, 5, 3); button.BorderBrush = Brushes.Transparent; button.Background = Brushes.Transparent;
         if (widget.Type == WidgetCatalog.Volume) button.PreviewMouseWheel += (_, e) =>
         { if (host.Audio.State.Output.Volume is { } volume) host.Audio.SetVolume(volume + Math.Sign(e.Delta) * 2); e.Handled = true; };
@@ -153,7 +180,12 @@ public sealed partial class BarWindow : Window, IBarWindow
             text.Text = string.IsNullOrEmpty(widget.Alias) ? value : widget.Alias + " · " + value;
             button.ToolTip = Tooltip(widget, endpoint);
             AutomationProperties.SetName(button, (definition?.Name ?? widget.Type) + ": " + text.Text);
-            button.IsEnabled = widget.Type != WidgetCatalog.Volume || endpoint.Availability == Availability.Available;
+            button.IsEnabled = widget.Type switch
+            {
+                WidgetCatalog.Volume => endpoint.Availability == Availability.Available,
+                WidgetCatalog.Microphone => endpoint.CanToggleMute,
+                _ => true
+            };
             icon.Foreground = endpoint.Availability != Availability.Available ? Brushes.DarkGray : endpoint.Muted == true ? Brushes.Orange : Brushes.White;
         });
         return button;
@@ -164,7 +196,17 @@ public sealed partial class BarWindow : Window, IBarWindow
         var card = new StackPanel { Margin = new Thickness(0, 0, 0, 10), Width = 286 };
         var heading = new DockPanel();
         var stateText = new TextBlock { FontSize = 13, Margin = new Thickness(6, 0, 0, 0), Foreground = new SolidColorBrush(Color.FromRgb(158, 205, 255)) };
-        DockPanel.SetDock(stateText, Dock.Right); heading.Children.Add(stateText);
+        Button? microphone = null;
+        if (widget.Type == WidgetCatalog.Microphone)
+        {
+            microphone = Button(stateText, "Estado del micrófono", host.Audio.ToggleMicrophoneMute);
+            microphone.Background = microphone.BorderBrush = Brushes.Transparent;
+            microphone.Padding = new Thickness(4, 0, 4, 0);
+            microphone.MinHeight = 0;
+            ToolTipService.SetShowOnDisabled(microphone, true);
+        }
+        FrameworkElement status = microphone is null ? stateText : microphone;
+        DockPanel.SetDock(status, Dock.Right); heading.Children.Add(status);
         var name = new TextBlock { FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 180 };
         heading.Children.Add(name); card.Children.Add(heading);
         if (widget.Type == WidgetCatalog.Volume)
@@ -195,10 +237,16 @@ public sealed partial class BarWindow : Window, IBarWindow
                 name.Text = string.IsNullOrEmpty(widget.Alias) ? endpoint.Name : widget.Alias;
                 name.ToolTip = Tooltip(widget, endpoint);
                 stateText.Text = widget.Type switch { WidgetCatalog.Microphone => MicText(endpoint), WidgetCatalog.Device => StatusText(endpoint.Availability), _ => "No compatible" };
+                if (microphone != null)
+                {
+                    microphone.IsEnabled = endpoint.CanToggleMute;
+                    microphone.ToolTip = name.ToolTip;
+                    AutomationProperties.SetName(microphone, "Micrófono (endpoint): " + stateText.Text);
+                }
             });
             if (widget.Type == WidgetCatalog.Microphone)
             {
-                var info = new TextBlock { Text = "ⓘ", FontSize = 12, Margin = new Thickness(0, 3, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, Focusable = true, ToolTip = "Solo mute del endpoint de Windows. El mute interno de Teams/Discord, el uso activo y el mute físico no expuesto son desconocidos. No controla el micrófono." };
+                var info = new TextBlock { Text = "ⓘ", FontSize = 12, Margin = new Thickness(0, 3, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, Focusable = true, ToolTip = MicrophoneScope };
                 AutomationProperties.SetName(info, "Información sobre el estado del micrófono"); card.Children.Add(info);
             }
         }
@@ -227,7 +275,7 @@ public sealed partial class BarWindow : Window, IBarWindow
         Add(menu, Config.Expanded ? "Contraer" : "Expandir", ToggleExpanded);
         Add(menu, Config.Orientation == BarOrientation.Horizontal ? "Orientación vertical" : "Orientación horizontal", () => { Config.Orientation = Config.Orientation == BarOrientation.Horizontal ? BarOrientation.Vertical : BarOrientation.Horizontal; Refresh(); host.ScheduleSave(); });
         var pin = new MenuItem { Header = "Siempre visible", IsCheckable = true, IsChecked = Config.AlwaysOnTop };
-        pin.Click += (_, _) => { Config.AlwaysOnTop = pin.IsChecked; Topmost = pin.IsChecked; host.ScheduleSave(); }; menu.Items.Add(pin);
+        pin.Click += (_, _) => { Config.AlwaysOnTop = pin.IsChecked; NativePlacement.SetTopmost(this, pin.IsChecked); host.ScheduleSave(); }; menu.Items.Add(pin);
         menu.Items.Add(new Separator()); Add(menu, "Cerrar solo esta barra", Close);
         return menu;
     }
@@ -240,6 +288,12 @@ public sealed partial class BarWindow : Window, IBarWindow
     private static string Glyph(string type) => type switch { WidgetCatalog.Volume => "\uE767", WidgetCatalog.Microphone => "\uE720", _ => "\uE7F4" };
     public static string StatusText(Availability availability) => availability switch { Availability.Available => "Disponible", Availability.Unavailable => "No disponible", Availability.Unsupported => "No compatible", Availability.Reconnecting => "Reconectando…", _ => "Desconocido" };
     public static string OutputText(EndpointState state) => state.Availability != Availability.Available ? StatusText(state.Availability) : state.Muted == true ? "Mute" : state.Volume is { } v ? v + "%" : "Desconocido";
-    public static string MicText(EndpointState state) => state.Availability != Availability.Available ? StatusText(state.Availability) : state.Muted switch { true => "Silenciado", false => "Abierto", null => "Desconocido" };
-    private static string Tooltip(WidgetInstance widget, EndpointState state) => (string.IsNullOrEmpty(widget.Alias) ? "" : widget.Alias + "\n") + state.Name + "\n" + (widget.Type == WidgetCatalog.Microphone ? "Mute del endpoint: " + MicText(state) + ". Teams/Discord, uso activo y mute físico no expuesto: desconocido. Sin control de micro." : OutputText(state)) + (state.Error == null ? "" : "\n" + state.Error);
+    public static string MicText(EndpointState state)
+    {
+        if (state.Availability != Availability.Available) return StatusText(state.Availability);
+        var status = state.Muted switch { true => "Silenciado", false => "Abierto", null => "Desconocido" };
+        return !state.MuteControlSupported ? status + " · Solo lectura" : state.Error != null ? status + " · Error" : status;
+    }
+    private const string MicrophoneScope = "Mute del dispositivo de entrada de Windows. El mute interno de Teams/Discord, el uso activo y el mute físico no expuesto son desconocidos.";
+    private static string Tooltip(WidgetInstance widget, EndpointState state) => (string.IsNullOrEmpty(widget.Alias) ? "" : widget.Alias + "\n") + state.Name + "\n" + (widget.Type == WidgetCatalog.Microphone ? MicText(state) + "\n" + MicrophoneScope : OutputText(state)) + (state.Error == null ? "" : "\n" + state.Error);
 }

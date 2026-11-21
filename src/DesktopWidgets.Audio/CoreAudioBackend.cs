@@ -76,7 +76,7 @@ public sealed class CoreAudioBackend : IAudioBackend
             if (enumerator == null || !registered) { Bind(); return; }
             // A missing microphone must not interrupt a healthy output (or vice versa).
             if (Read(output).Availability != Availability.Available) { ClearBinding(output); output = Open(0); }
-            if (Read(input).Availability != Availability.Available) { ClearBinding(input); input = Open(1); }
+            if (Read(input, capture: true).Availability != Availability.Available) { ClearBinding(input); input = Open(1); }
             Publish();
         });
     }
@@ -135,20 +135,23 @@ public sealed class CoreAudioBackend : IAudioBackend
     }
     private void Publish()
     {
-        var outState = Read(output); var inState = Read(input);
+        var outState = Read(output); var inState = Read(input, capture: true);
         needsRetry = outState.Availability != Availability.Available || inState.Availability != Availability.Available;
         Changed?.Invoke(new(outState, inState));
     }
-    private static EndpointState Read(Binding? binding)
+    private static EndpointState Read(Binding? binding, bool capture = false)
     {
         if (binding == null) return EndpointState.Missing;
         if (binding.Volume == null) return new(binding.Availability, binding.Name);
         try
         {
             Check(binding.Volume.GetMute(out var mute));
-            Check(binding.Volume.GetMasterVolumeLevelScalar(out var scalar));
-            if (!float.IsFinite(scalar)) return new(Availability.Unknown, binding.Name, Error: "Volumen inválido");
-            return new(Availability.Available, binding.Name, Math.Clamp((int)Math.Round(scalar * 100), 0, 100), mute);
+            var volumeResult = binding.Volume.GetMasterVolumeLevelScalar(out var scalar);
+            int? volume = volumeResult >= 0 && float.IsFinite(scalar) ? Math.Clamp((int)Math.Round(scalar * 100), 0, 100) : null;
+            if (capture)
+                return new(Availability.Available, binding.Name, Volume: volume, Muted: mute, Error: binding.MuteError, MuteControlSupported: binding.MuteControlSupported);
+            Check(volumeResult);
+            return volume == null ? new(Availability.Unknown, binding.Name, Error: "Volumen inválido") : new(Availability.Available, binding.Name, volume, mute);
         }
         catch (COMException ex)
         {
@@ -165,6 +168,30 @@ public sealed class CoreAudioBackend : IAudioBackend
         try { if (output?.Volume is { } volume) Check(volume.SetMute(mute, ref context)); Publish(); }
         catch (COMException) { RequestBind(); }
     });
+    public void ToggleInputMute()
+    {
+        var requested = Volatile.Read(ref input);
+        Enqueue(() =>
+        {
+            if (requested == null || requested != input || !requested.MuteControlSupported || requested.Volume is not { } endpoint) return;
+            try
+            {
+                Check(endpoint.GetMute(out var muted));
+                Check(endpoint.SetMute(!muted, ref context));
+                Check(endpoint.GetMute(out var confirmed));
+                requested.MuteError = confirmed == muted ? "Windows no confirmó el cambio de mute del micrófono." : null;
+            }
+            catch (COMException ex)
+            {
+                log?.Invoke($"Mute de entrada: 0x{ex.HResult:X8}");
+                requested.MuteControlSupported = (uint)ex.HResult is not (0x80004001 or 0x80004002 or 0x80070032);
+                requested.MuteError = requested.MuteControlSupported
+                    ? "Windows no pudo cambiar el mute del micrófono."
+                    : "Este dispositivo no admite el control de mute.";
+            }
+            Publish();
+        });
+    }
     private void ClearBindings()
     {
         ClearBinding(output); ClearBinding(input);
@@ -196,5 +223,12 @@ public sealed class CoreAudioBackend : IAudioBackend
         if (Volatile.Read(ref started) != 0 && Thread.CurrentThread != thread) thread.Join();
         work.Dispose(); Changed = null;
     }
-    private sealed record Binding(IAudioEndpointVolume? Volume, string Name, Availability Availability = Availability.Available);
+    private sealed class Binding(IAudioEndpointVolume? volume, string name, Availability availability = Availability.Available)
+    {
+        public IAudioEndpointVolume? Volume { get; } = volume;
+        public string Name { get; } = name;
+        public Availability Availability { get; } = availability;
+        public bool MuteControlSupported { get; set; } = true;
+        public string? MuteError { get; set; }
+    }
 }

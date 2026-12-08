@@ -24,6 +24,21 @@ public sealed class NotificationRulesWindow : Window
 
     private readonly AppHost host;
     private readonly Dictionary<string, List<NotificationRule>> drafts;
+    private readonly StackPanel navigation = new();
+    private readonly TextBlock contextHeading = Named(new TextBlock { TextWrapping = TextWrapping.Wrap, FontWeight = FontWeights.SemiBold }, "Entidad contextual del aviso");
+    private readonly StackPanel entityFields = new();
+    private Button showNavigation = null!;
+    private readonly ComboBox scope = Named(new ComboBox { DisplayMemberPath = "Label" }, "Ámbito de avisos");
+    private readonly TextBox search = Named(new TextBox(), "Buscar en avisos");
+    private readonly CheckBox configuredOnly = Named(new CheckBox { Content = "Con avisos configurados (todas las entidades)" }, "Con avisos configurados");
+    private readonly TextBlock navigationStatus = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.75 };
+    private IReadOnlyList<BarConfiguration>? contextBars;
+    private Guid? currentBarId;
+    private IReadOnlyList<string>? directIds;
+    private readonly HashSet<string> extraIds = new(StringComparer.Ordinal);
+    private int navigationScope;
+    private string navigationQuery = "";
+    private bool navigationConfigured;
     private readonly CheckBox enabled = new() { Content = "Activar avisos de Desktop Widgets" };
     private readonly CheckBox ruleEnabled = new() { Content = "Activar este aviso" };
     private readonly CheckBox blinkEnabled = new() { Content = "Parpadear" };
@@ -36,6 +51,7 @@ public sealed class NotificationRulesWindow : Window
     private readonly ComboBox priority = Named(new ComboBox { ItemsSource = new[] { "Informativa", "Importante", "Crítica" } }, "Prioridad del aviso");
     private readonly StackPanel fromFields = new(), toFields = new(), eventFields = new();
     private readonly StackPanel ruleEditor = new();
+    private readonly TextBlock confirmationHint = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 5, 0, 5) };
     private readonly ComboBox sound = Named(new ComboBox { DisplayMemberPath = "Label", ItemsSource = SoundChoices }, "Sonido del aviso");
     private readonly TextBox file = Named(new TextBox { IsReadOnly = true }, "Archivo de sonido");
     private readonly Slider volume = Named(new Slider { Minimum = 0, Maximum = 100, TickFrequency = 1, IsSnapToTickEnabled = true }, "Volumen del aviso");
@@ -45,27 +61,24 @@ public sealed class NotificationRulesWindow : Window
     private readonly TextBox color = Named(new TextBox { MaxLength = 7 }, "Color de parpadeo");
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
     private readonly Border sample = new() { CornerRadius = new CornerRadius(5), Padding = new Thickness(6, 3, 6, 3), Child = new TextBlock { Text = "Vista previa" } };
-    private EntityChoice? selected;
+    private NotificationEntityChoice? selected;
     private int ruleIndex;
     private bool loading, closed;
     private int previewVersion;
+    private int catalogQueued;
 
-    public NotificationRulesWindow(AppHost host, IEnumerable<string>? draftIds = null)
+    public NotificationRulesWindow(AppHost host, IReadOnlyList<BarConfiguration>? bars = null, Guid? barId = null, IReadOnlyList<string>? entityIds = null)
     {
         this.host = host;
+        contextBars = bars; currentBarId = barId; directIds = entityIds;
         var configuration = host.Manager.Configuration;
         drafts = configuration.NotificationRules.GroupBy(rule => rule.EntityId, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.Ordinal);
         enabled.IsChecked = configuration.NotificationsEnabled;
-        var ids = configuration.Bars.SelectMany(bar => bar.Compact.Concat(bar.ExpandedWidgets))
-            .Select(HomeAssistantWidgetSettings.GetIndicatorId).OfType<string>()
-            .Concat(drafts.Keys).Concat(draftIds ?? []).Distinct(StringComparer.Ordinal).ToArray();
-        var choices = HomeEntityCatalog.Search(host.HomeAssistant.State, ids, Enum.GetValues<EntityDomain>(), "");
-        entity.ItemsSource = choices;
 
         Title = "Desktop Widgets · Avisos de entidades";
         Style = (Style)Application.Current.FindResource(typeof(Window));
-        Width = 540; Height = 700; MinWidth = 400; MinHeight = 440;
+        Width = 600; Height = 760; MinWidth = 440; MinHeight = 440;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         var root = new DockPanel { Margin = new Thickness(16) };
         var footer = new StackPanel();
@@ -77,25 +90,33 @@ public sealed class NotificationRulesWindow : Window
 
         var body = new StackPanel();
         body.Children.Add(enabled);
-        AddField(body, "Entidad", entity);
-        body.Children.Add(BarWindow.Button("Buscar entidad…", "Buscar entidad para el aviso", () =>
+        scope.ItemsSource = new ScopeChoice[] { new("En esta barra", NotificationScope.CurrentBar), new("En mis barras", NotificationScope.AllBars), new("Otras entidades", NotificationScope.OtherEntities) };
+        navigationScope = barId.HasValue ? 0 : 1; scope.SelectedIndex = navigationScope;
+        AddField(navigation, "Ámbito", scope);
+        AddField(navigation, "Buscar por nombre o entity_id", search); navigation.Children.Add(configuredOnly);
+        navigation.Children.Add(navigationStatus); body.Children.Add(navigation); body.Children.Add(contextHeading);
+        AddField(entityFields, "Entidad", entity); body.Children.Add(entityFields);
+        VirtualizingPanel.SetIsVirtualizing(entity, true); VirtualizingPanel.SetVirtualizationMode(entity, VirtualizationMode.Recycling);
+        entity.ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(VirtualizingStackPanel)));
+        entity.SetValue(ScrollViewer.CanContentScrollProperty, true);
+        var entityStyle = new Style(typeof(ComboBoxItem));
+        entityStyle.Setters.Add(new Setter(ToolTipProperty, new System.Windows.Data.Binding("Label"))); entity.ItemContainerStyle = entityStyle;
+        var browse = BarWindow.Button("Buscar entidad…", "Buscar entidad para el aviso", () => ChooseEntity());
+        navigation.Children.Add(browse);
+        showNavigation = BarWindow.Button("Ver todos los avisos…", "Ver navegación de avisos", () =>
         {
             if (!StoreDraft()) return;
-            var picker = new EntityPickerWindow(host, selected == null ? [] : [selected.Id], single: true) { Owner = this };
-            if (picker.ShowDialog() != true) return;
-            var id = picker.SelectedIds[0];
-            var latest = HomeEntityCatalog.Search(host.HomeAssistant.State, ids.Concat(drafts.Keys).Append(id), Enum.GetValues<EntityDomain>(), "");
-            loading = true;
-            entity.ItemsSource = latest;
-            entity.SelectedItem = latest.Single(choice => choice.Id == id);
-            loading = false;
-            OnSelectionChanged();
-        }));
+            directIds = null; navigation.Visibility = Visibility.Visible; contextHeading.Visibility = Visibility.Collapsed;
+            showNavigation.Visibility = Visibility.Collapsed; entityFields.Visibility = Visibility.Visible;
+            LoadNavigation(selected?.Id);
+        });
+        body.Children.Add(showNavigation);
         AddField(ruleEditor, "Reglas de la entidad", ruleList);
         var ruleCommands = new WrapPanel();
         ruleCommands.Children.Add(BarWindow.Button("Añadir regla", "Añadir regla de aviso", AddRule));
         ruleCommands.Children.Add(BarWindow.Button("Quitar regla", "Quitar regla de aviso", RemoveRule));
         ruleEditor.Children.Add(ruleCommands);
+        ruleEditor.Children.Add(confirmationHint);
         ruleEditor.Children.Add(BuildForm());
         ruleEditor.Visibility = Visibility.Collapsed;
         body.Children.Add(ruleEditor);
@@ -103,16 +124,107 @@ public sealed class NotificationRulesWindow : Window
         root.Children.Add(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
         Content = root;
         host.Notifications.BlinkChanged += UpdateSample;
+        host.HomeAssistant.Changed += OnCatalogChanged;
         Closed += (_, _) =>
         {
             closed = true;
             host.Notifications.BlinkChanged -= UpdateSample;
+            host.HomeAssistant.Changed -= OnCatalogChanged;
             host.Notifications.StopSoundPreview();
         };
         entity.SelectionChanged += (_, _) => OnSelectionChanged();
         ruleList.SelectionChanged += (_, _) => OnRuleChanged();
-        entity.SelectedItem = choices.FirstOrDefault(choice => drafts.ContainsKey(choice.Id)) ?? choices.FirstOrDefault();
-        if (entity.SelectedItem == null) status.Text = "Conecta Home Assistant y elige una entidad para configurar su aviso.";
+        scope.SelectionChanged += (_, _) => ChangeNavigation(); search.TextChanged += (_, _) => ChangeNavigation();
+        configuredOnly.Click += (_, _) => ChangeNavigation(); enabled.Click += (_, _) => ChangeNavigation();
+        navigation.Visibility = directIds is { Count: > 0 } ? Visibility.Collapsed : Visibility.Visible;
+        contextHeading.Visibility = directIds is { Count: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+        showNavigation.Visibility = contextHeading.Visibility;
+        entityFields.Visibility = directIds is { Count: 1 } ? Visibility.Collapsed : Visibility.Visible;
+        LoadNavigation(directIds?.FirstOrDefault());
+    }
+
+    private IEnumerable<BarConfiguration> Bars => contextBars ?? host.Manager.Configuration.Bars;
+    private IEnumerable<NotificationRule> DraftRules => drafts.Values.SelectMany(list => list);
+    private void ChooseEntity()
+    {
+        if (!StoreDraft()) return;
+        var picker = new EntityPickerWindow(host, selected == null ? [] : [selected.Id], single: true) { Owner = this };
+        if (picker.ShowDialog() != true) return;
+        var id = picker.SelectedIds[0]; extraIds.Add(id);
+        loading = true;
+        try { scope.SelectedIndex = 2; configuredOnly.IsChecked = false; search.Text = ""; }
+        finally { loading = false; }
+        RememberNavigation(); LoadNavigation(id);
+    }
+    private void RememberNavigation() { navigationScope = scope.SelectedIndex; navigationQuery = search.Text; navigationConfigured = configuredOnly.IsChecked == true; }
+    private void ChangeNavigation()
+    {
+        if (loading) return;
+        if (!StoreDraft())
+        {
+            loading = true;
+            try { scope.SelectedIndex = navigationScope; search.Text = navigationQuery; configuredOnly.IsChecked = navigationConfigured; }
+            finally { loading = false; }
+            return;
+        }
+        RememberNavigation(); LoadNavigation(selected?.Id);
+    }
+    private void LoadNavigation(string? preferId)
+    {
+        var previousId = selected?.Id; var previousRule = ruleIndex;
+        loading = true;
+        try
+        {
+            scope.IsEnabled = !navigationConfigured;
+            var choices = NotificationNavigation.Choices(host.HomeAssistant.State, Bars, currentBarId,
+                (scope.SelectedItem as ScopeChoice)?.Scope ?? NotificationScope.AllBars, DraftRules, enabled.IsChecked == true,
+                navigationConfigured, extraIds, directIds != null ? "" : search.Text, directIds, host.Manager.Configuration.HomeDevices);
+            entity.ItemsSource = choices;
+            selected = choices.FirstOrDefault(choice => choice.Id == preferId) ?? choices.FirstOrDefault(choice => choice.Summary.Total > 0) ?? choices.FirstOrDefault();
+            entity.SelectedItem = selected;
+            ruleEditor.Visibility = selected == null ? Visibility.Collapsed : Visibility.Visible;
+            if (selected != null) LoadRule(selected.Id == previousId ? Math.Clamp(previousRule, 0, Math.Max(0, Rules.Count - 1)) : 0);
+            contextHeading.Text = selected?.Label ?? "Sin entidades compatibles";
+            navigationStatus.Text = navigationConfigured ? "Todas las reglas, también de entidades sin indicadores o no encontradas."
+                : scope.SelectedIndex == 2 ? "Usa Buscar entidad… para elegir cualquier entidad con el selector jerárquico."
+                : scope.SelectedIndex == 0 && currentBarId == null ? "Abre los avisos desde el editor de una barra para usar este ámbito."
+                : choices.Count + " entidades · " + (scope.SelectedIndex == 0 ? "Vistas compacta y expandida de esta barra." : "Todas las barras configuradas.");
+            if (choices.Count == 0) navigationStatus.Text += " Sin coincidencias.";
+        }
+        finally { loading = false; }
+    }
+    public void Navigate(IReadOnlyList<BarConfiguration>? bars, Guid? barId, IReadOnlyList<string>? ids)
+    {
+        if (ids == null && barId == currentBarId) { contextBars = bars; if (Opacity > 0) Activate(); return; }
+        if (!StoreDraft()) { if (Opacity > 0) Activate(); return; }
+        contextBars = bars; currentBarId = barId; directIds = ids;
+        loading = true;
+        try { scope.SelectedIndex = barId.HasValue ? 0 : 1; search.Text = ""; configuredOnly.IsChecked = false; }
+        finally { loading = false; }
+        RememberNavigation(); navigation.Visibility = ids is { Count: > 0 } ? Visibility.Collapsed : Visibility.Visible;
+        contextHeading.Visibility = ids is { Count: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+        showNavigation.Visibility = contextHeading.Visibility; entityFields.Visibility = ids is { Count: 1 } ? Visibility.Collapsed : Visibility.Visible;
+        LoadNavigation(ids?.FirstOrDefault()); if (Opacity > 0) Activate();
+    }
+    private void OnCatalogChanged()
+    {
+        if (closed || Dispatcher.HasShutdownStarted || Interlocked.Exchange(ref catalogQueued, 1) != 0) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref catalogQueued, 0);
+            if (closed) return;
+            // Refresh names/availability without storing or replacing the in-progress rule form.
+            var choices = NotificationNavigation.Choices(host.HomeAssistant.State, Bars, currentBarId,
+                (scope.SelectedItem as ScopeChoice)?.Scope ?? NotificationScope.AllBars, DraftRules, enabled.IsChecked == true,
+                navigationConfigured, extraIds, directIds != null ? "" : search.Text, directIds, host.Manager.Configuration.HomeDevices);
+            if (choices.SequenceEqual(entity.Items.OfType<NotificationEntityChoice>())) return;
+            var replacement = choices.FirstOrDefault(choice => choice.Id == selected?.Id);
+            if (selected != null && replacement == null) return;
+            loading = true;
+            try { selected = replacement; entity.ItemsSource = choices; entity.SelectedItem = selected; }
+            finally { loading = false; }
+            if (selected != null) contextHeading.Text = selected.Label;
+        });
     }
 
     private StackPanel BuildForm()
@@ -172,7 +284,8 @@ public sealed class NotificationRulesWindow : Window
                 entity.SelectedItem = selected;
                 return;
             }
-            selected = entity.SelectedItem as EntityChoice;
+            selected = entity.SelectedItem as NotificationEntityChoice;
+            contextHeading.Text = selected?.Label ?? "Sin entidades compatibles";
             ruleEditor.Visibility = selected == null ? Visibility.Collapsed : Visibility.Visible;
             if (selected != null) LoadRule(0);
         }
@@ -192,8 +305,10 @@ public sealed class NotificationRulesWindow : Window
     private NotificationRule DefaultRule() => new()
     {
         EntityId = selected!.Id, Enabled = false,
-        Trigger = selected.Domain == EntityDomain.Event ? EntityTrigger.Occurrence : EntityTrigger.Transition
+        Trigger = IsSystemProfile ? EntityTrigger.Occurrence : selected.Domain == EntityDomain.Event ? EntityTrigger.Occurrence : EntityTrigger.Transition,
+        OccurrenceType = IsSystemProfile ? ProxmoxSystems.Unavailable : null
     };
+    private bool IsSystemProfile => host.Manager.Configuration.HomeDevices.Any(profile => profile.EntityId == selected?.Id && HomeDeviceProfile.IsSystem(profile.Kind));
 
     private void LoadRule(int index)
     {
@@ -203,7 +318,13 @@ public sealed class NotificationRulesWindow : Window
         var profile = host.Manager.Configuration.HomeDevices.FirstOrDefault(item => item.EntityId == selected.Id);
         var washer = selected.Domain == EntityDomain.Sensor && (HomeDeviceProjection.UsesWasher(profile, observation)
             || host.Notifications.ReadDevice(selected.Id)?.IsWasher == true);
-        var signals = washer ? new[] { HomeDeviceProjection.CycleCompleted, HomeDeviceProjection.DeviceError }
+        var system = profile != null && HomeDeviceProfile.IsSystem(profile.Kind);
+        confirmationHint.Visibility = system ? Visibility.Visible : Visibility.Collapsed;
+        confirmationHint.Text = system ? $"Las condiciones confirmadas esperan {profile!.ConfirmationSeconds} s. Las reglas anteriores de estado o disponibilidad se conservan y actúan sin esa espera." : "";
+        var signals = system ? ProxmoxSystems.Signals.Where(signal => signal != ProxmoxSystems.UnexpectedStop || profile!.ExpectedState == ExpectedSystemState.Running)
+                .Where(signal => signal != ProxmoxSystems.UnexpectedStart || profile!.ExpectedState == ExpectedSystemState.Stopped)
+                .Where(signal => signal != ProxmoxSystems.NodeUnresponsive || profile!.Kind == HomeDeviceKind.ProxmoxNode).ToArray()
+            : washer ? new[] { HomeDeviceProjection.CycleCompleted, HomeDeviceProjection.DeviceError }
             : selected.Domain == EntityDomain.MediaPlayer ? [HomeDeviceProjection.PowerOn, HomeDeviceProjection.PowerOff] : [];
         var states = (washer ? DevicePresentation.WasherStates : EntityPresentation.KnownStates(selected.Domain, observation?.Details?.DeviceClass))
             .Concat(new[] { observation?.Value, rule.From, rule.To }.OfType<string>().Where(value => value is not ("unknown" or "unavailable"))
@@ -215,8 +336,8 @@ public sealed class NotificationRulesWindow : Window
         var isEvent = selected.Domain == EntityDomain.Event;
         var choices = TriggerOptions.Where(option => option.Trigger == rule.Trigger && (option.Trigger != EntityTrigger.Occurrence
                 || !signals.Contains(rule.OccurrenceType))
-            || (option.Trigger is EntityTrigger.AvailabilityLost or EntityTrigger.AvailabilityRestored)
-            || (option.Trigger == EntityTrigger.Occurrence) == isEvent)
+            || !system && ((option.Trigger is EntityTrigger.AvailabilityLost or EntityTrigger.AvailabilityRestored)
+            || (option.Trigger == EntityTrigger.Occurrence) == isEvent))
             .Concat(signals.Select(type => new TriggerChoice(DevicePresentation.SignalLabel(type), EntityTrigger.Occurrence, type))).ToArray();
         trigger.ItemsSource = choices;
         trigger.SelectedItem = choices.First(option => option.Trigger == rule.Trigger && option.Signal == (signals.Contains(rule.OccurrenceType) ? rule.OccurrenceType : null));
@@ -399,8 +520,8 @@ public sealed class NotificationRulesWindow : Window
         loading = true;
         try { if (selected != null) UpdateRuleList(); }
         finally { loading = false; }
-        status.Text = host.SaveNotificationSettings(enabled.IsChecked == true, rules)
-            ? "Avisos guardados." : host.Status;
+        if (host.SaveNotificationSettings(enabled.IsChecked == true, rules)) { LoadNavigation(selected?.Id); status.Text = "Avisos guardados."; }
+        else status.Text = host.Status;
     }
 
     private static void AddField(Panel parent, string label, FrameworkElement control)
@@ -416,4 +537,5 @@ public sealed class NotificationRulesWindow : Window
     }
     private sealed record TriggerChoice(string Label, EntityTrigger Trigger, string? Signal = null);
     private sealed record SoundChoice(string Label, NotificationSound Source);
+    private sealed record ScopeChoice(string Label, NotificationScope Scope);
 }

@@ -120,8 +120,8 @@ internal static partial class Program
                 var entities = Named<ComboBox>(settings, "Entidad del aviso");
                 void Pick(string id)
                 {
-                    entities.SelectedItem = entities.Items.Cast<EntityChoice>().Single(choice => choice.Id == id);
-                    Assert(((EntityChoice)entities.SelectedItem).Id == id);
+                    entities.SelectedItem = entities.Items.Cast<NotificationEntityChoice>().Single(choice => choice.Id == id);
+                    Assert(((NotificationEntityChoice)entities.SelectedItem).Id == id);
                 }
                 var trigger = Named<ComboBox>(settings, "Condición del aviso");
                 void State(string name, string value)

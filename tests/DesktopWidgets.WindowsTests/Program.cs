@@ -23,6 +23,8 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "--inspect-proxmox") return InspectProxmox(args[1], args[2]).GetAwaiter().GetResult();
+        if (args.Length == 5 && args[0] == "--cover-child") return RunCoverChild(args);
         if (args.Length == 2 && args[0] == "--lifecycle-child") return RunLifecycleChild(args[1]);
         evidence = Path.GetFullPath(args.FirstOrDefault() ?? "artifacts/windows-tests"); Directory.CreateDirectory(evidence);
         Console.WriteLine($"Environment: {Environment.OSVersion}; .NET {Environment.Version}; x64={Environment.Is64BitProcess}");
@@ -35,6 +37,14 @@ internal static partial class Program
         if (args.Contains("--picker-tests"))
         {
             CheckGroupedPicker(); CheckHierarchicalPicker(); app.Shutdown(); return failures == 0 ? 0 : 1;
+        }
+        if (args.Contains("--alert-tests"))
+        {
+            CheckContextualAlerts(); app.Shutdown(); return failures == 0 ? 0 : 1;
+        }
+        if (args.Contains("--proxmox-tests"))
+        {
+            CheckProxmox(); app.Shutdown(); return failures == 0 ? 0 : 1;
         }
         var data = Path.Combine(evidence, "data-" + Guid.NewGuid().ToString("N"));
         var backend = new TestBackend(); var provider = new AudioProvider(backend);
@@ -325,6 +335,8 @@ internal static partial class Program
         CheckAppliances();
         CheckGroupedPicker();
         CheckHierarchicalPicker();
+        CheckContextualAlerts();
+        CheckProxmox();
         CheckWindowRestoration();
         Check("application explicit exit terminates child process with zero bars", () =>
         {

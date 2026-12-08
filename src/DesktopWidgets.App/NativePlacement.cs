@@ -24,6 +24,33 @@ internal static class NativePlacement
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool EnumDisplayDevices(string device, uint index, ref DisplayDevice display, uint flags);
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+    [DllImport("user32.dll")] private static extern nint GetWindowLongPtrW(nint hwnd, int index);
+    // Reads WS_EX_TOPMOST from the HWND; Window.Topmost only reflects what WPF last asked for.
+    public static bool IsTopmost(Window window) => (GetWindowLongPtrW(new WindowInteropHelper(window).Handle, -20).ToInt64() & 8) != 0;
+    [DllImport("user32.dll")] private static extern nint GetWindow(nint hwnd, uint command);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint process);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out int value, int size);
+    // Process name of a window above this one that hides it completely, or null. Own windows, partial
+    // overlaps (tooltips, small popups), cloaked windows and click-through overlays do not count.
+    public static string? CoveringProcess(Window window)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == 0 || !GetWindowRect(hwnd, out var own)) return null;
+        var current = hwnd;
+        for (var step = 0; step < 512 && (current = GetWindow(current, 3)) != 0; step++)
+        {
+            if (!IsWindowVisible(current) || (GetWindowLongPtrW(current, -20).ToInt64() & 0x20) != 0) continue;
+            if (DwmGetWindowAttribute(current, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0) continue;
+            if (!GetWindowRect(current, out var other) || other.Left > own.Left || other.Top > own.Top
+                || other.Right < own.Right || other.Bottom < own.Bottom) continue;
+            GetWindowThreadProcessId(current, out var id);
+            if (id == Environment.ProcessId) continue;
+            try { using var process = System.Diagnostics.Process.GetProcessById((int)id); return process.ProcessName; }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return "otra aplicación"; }
+        }
+        return null;
+    }
     private static double Dpi(nint hwnd) => Math.Max(96, GetDpiForWindow(hwnd)) / 96d;
     private static string StableId(Forms.Screen screen)
     {

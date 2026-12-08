@@ -69,6 +69,8 @@ public static class HomeAssistantWidgetSettings
     public static string? GetLightId(WidgetInstance widget) => widget.Settings.TryGetValue(EntityId, out var id) && HomeAssistantContract.IsLight(id) ? id : null;
     public static string? GetIndicatorId(WidgetInstance widget) => widget.Type switch
     {
+        WidgetCatalog.Proxmox when widget.Settings.TryGetValue(EntityId, out var systemId)
+            && HomeEntityCatalog.Domain(systemId) is EntityDomain.Sensor or EntityDomain.BinarySensor => systemId,
         WidgetCatalog.Light => GetLightId(widget),
         WidgetCatalog.HomeEntity when widget.Settings.TryGetValue(EntityId, out var id)
             && HomeEntityCatalog.Domain(id) is not (null or EntityDomain.Light) => id,

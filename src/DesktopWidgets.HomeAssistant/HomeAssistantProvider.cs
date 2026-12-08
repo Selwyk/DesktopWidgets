@@ -27,8 +27,11 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider, IEntityEvent
     private IHomeAssistantSession? activeSession;
     private bool disposed;
     private long generation;
-    public HomeAssistantProvider(IHomeAssistantSessionFactory? factory = null, TimeSpan? confirmationTimeout = null, Func<int, TimeSpan>? retryDelay = null)
+    private readonly Action<string>? log;
+    public HomeAssistantProvider(IHomeAssistantSessionFactory? factory = null, TimeSpan? confirmationTimeout = null, Func<int, TimeSpan>? retryDelay = null,
+        Action<string>? log = null)
     {
+        this.log = log;
         this.factory = factory ?? new HomeAssistantSessionFactory();
         this.confirmationTimeout = confirmationTimeout ?? TimeSpan.FromSeconds(12);
         this.retryDelay = retryDelay ?? (n => TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Min(n, 5)))));
@@ -71,6 +74,14 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider, IEntityEvent
     private async Task ConnectLoopAsync(Uri server, string token, CancellationToken ct)
     {
         var attempt = 0;
+        // Retries repeat every few seconds: record each cause once, and the recovery.
+        string? logged = null;
+        void Record(string? cause)
+        {
+            if (cause == logged) return;
+            log?.Invoke("Home Assistant: " + (cause ?? "conexión restablecida"));
+            logged = cause;
+        }
         while (!ct.IsCancellationRequested)
         {
             Publish(attempt == 0 ? HomeAssistantConnectionState.Connecting : HomeAssistantConnectionState.Reconnecting, attempt == 0 ? null : "Sin conexión. Reintentando…");
@@ -96,14 +107,17 @@ public sealed class HomeAssistantProvider : IHomeAssistantProvider, IEntityEvent
                 }
                 Publish(HomeAssistantConnectionState.Connected);
                 attempt = 0;
+                Record(null);
                 await foreach (var change in session.ObserveAsync(ct).ConfigureAwait(false)) Apply(change);
                 if (!ct.IsCancellationRequested) throw new HomeAssistantException(HomeAssistantFailure.Connection, "Conexión interrumpida.");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch (HomeAssistantException ex) when (ex.Kind == HomeAssistantFailure.Authentication)
-            { Publish(HomeAssistantConnectionState.AuthenticationFailed, ex.Message); return; }
+            { Record(ex.Message); Publish(HomeAssistantConnectionState.AuthenticationFailed, ex.Message); return; }
             catch (Exception ex) when (ex is HomeAssistantException or HttpRequestException or WebSocketException or IOException or JsonException or OperationCanceledException or ArgumentException)
             {
+                // Only our own messages or the exception type: system messages may carry the server address.
+                Record(ex is HomeAssistantException safe ? safe.Message : ex.GetType().Name);
                 Publish(HomeAssistantConnectionState.Reconnecting, ex is HomeAssistantException known ? known.Message : "No se pudo conectar con Home Assistant.");
             }
             finally { lock (gate) activeSession = null; }

@@ -16,7 +16,7 @@ public static class DevicePresentation
         new("off", "Apagada"), new("idle", "Inactiva"), new("powered", "Encendida · fase desconocida"), new("washing", "Lavando"), new("paused", "Pausada"),
         new("completed", "Finalizada"), new("error", "Error")
     ]);
-    public static string SignalLabel(string value) => value switch
+    public static string SignalLabel(string value) => ProxmoxSystems.Signals.Contains(value) ? ProxmoxSystems.SignalLabel(value) : value switch
     {
         HomeDeviceProjection.PowerOn => "Encendido confirmado", HomeDeviceProjection.PowerOff => "Apagado confirmado",
         HomeDeviceProjection.CycleCompleted => "Fin de lavado", HomeDeviceProjection.DeviceError => "Error de lavadora", _ => value

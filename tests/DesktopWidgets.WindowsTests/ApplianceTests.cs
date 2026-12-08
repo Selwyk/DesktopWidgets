@@ -98,7 +98,7 @@ internal static partial class Program
             try
             {
                 var entities = Named<ComboBox>(rules, "Entidad del aviso");
-                entities.SelectedItem = entities.Items.Cast<EntityChoice>().Single(choice => choice.Id == washer);
+                entities.SelectedItem = entities.Items.Cast<NotificationEntityChoice>().Single(choice => choice.Id == washer);
                 var triggers = Named<ComboBox>(rules, "Condición del aviso");
                 triggers.SelectedItem = triggers.Items.Cast<object>().Single(item =>
                     item.GetType().GetProperty("Label")?.GetValue(item) as string == "Fin de lavado");

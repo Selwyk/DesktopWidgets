@@ -11,7 +11,8 @@ public sealed partial class BarWindow : Window, IBarWindow
     private readonly List<Action<AudioState>> updates = [];
     private readonly List<Action<HomeAssistantViewState>> homeAssistantUpdates = [];
     private readonly List<Action> notificationUpdates = [];
-    private readonly DispatcherTimer highlight;
+    private readonly DispatcherTimer highlight, topmostRetry, coverWatch;
+    private int topmostAttempt, coveredStreak, coverPause;
     private int queued;
     private bool closing, placing, dragging, repositionQueued;
     private HwndSource? source;
@@ -29,6 +30,10 @@ public sealed partial class BarWindow : Window, IBarWindow
         if (diagnostics) Opacity = 0;
         highlight = new() { Interval = TimeSpan.FromMilliseconds(800) };
         highlight.Tick += StopHighlight;
+        topmostRetry = new(DispatcherPriority.Background);
+        topmostRetry.Tick += RetryTopmost;
+        coverWatch = new(DispatcherPriority.Background);
+        coverWatch.Tick += RaiseIfCovered;
         host.Audio.Changed += OnAudio;
         host.HomeAssistant.Changed += OnAudio;
         host.Notifications.BlinkChanged += UpdateNotificationHighlights;
@@ -41,12 +46,18 @@ public sealed partial class BarWindow : Window, IBarWindow
             try { NativePlacement.Prepare(this, Config); }
             finally { placing = false; }
         };
-        Loaded += (_, _) => Reposition();
+        Loaded += (_, _) =>
+        {
+            Reposition(); ScheduleTopmostRetry();
+            if (host.CoverCheck > TimeSpan.Zero) { coverWatch.Interval = host.CoverCheck; coverWatch.Start(); }
+        };
         ContentRendered += (_, _) => Reposition();
         SizeChanged += (_, _) => QueueReposition();
         Closed += (_, _) =>
         {
             closing = true; highlight.Stop(); highlight.Tick -= StopHighlight;
+            topmostRetry.Stop(); topmostRetry.Tick -= RetryTopmost;
+            coverWatch.Stop(); coverWatch.Tick -= RaiseIfCovered;
             host.Audio.Changed -= OnAudio; updates.Clear();
             host.HomeAssistant.Changed -= OnAudio; homeAssistantUpdates.Clear();
             host.Notifications.BlinkChanged -= UpdateNotificationHighlights; notificationUpdates.Clear();
@@ -60,6 +71,41 @@ public sealed partial class BarWindow : Window, IBarWindow
     {
         if (message is 0x02E0 or 0x007E || (message == 0x001A && wp == 0x002F)) QueueReposition();
         return 0;
+    }
+    // At Windows sign-in a bar can end up not on top although the setting is saved.
+    private void ScheduleTopmostRetry()
+    {
+        if (closing || topmostAttempt >= host.TopmostRetries.Count) return;
+        topmostRetry.Interval = host.TopmostRetries[topmostAttempt];
+        topmostRetry.Start();
+    }
+    private void RetryTopmost(object? sender, EventArgs args)
+    {
+        topmostRetry.Stop(); topmostAttempt++;
+        // Mouse capture means an open menu or a drag: do not raise the bar over it.
+        if (!closing && !dragging && Mouse.Captured == null && Config.AlwaysOnTop)
+        {
+            var kept = NativePlacement.IsTopmost(this);
+            host.Log($"Siempre visible: barra {BarId} intento {topmostAttempt}/{host.TopmostRetries.Count}: estado {(kept ? "conservado" : "perdido")}");
+            try { NativePlacement.SetTopmost(this, true); }
+            catch (System.ComponentModel.Win32Exception ex) { host.Log($"Siempre visible: error Win32 {ex.NativeErrorCode}"); }
+        }
+        ScheduleTopmostRetry();
+    }
+    public string? CoveredBy() => NativePlacement.CoveringProcess(this);
+    // Another topmost window (a full-screen player, for instance) can be raised over the bar at any time.
+    private void RaiseIfCovered(object? sender, EventArgs args)
+    {
+        if (closing || dragging || Mouse.Captured != null || !IsVisible || !Config.AlwaysOnTop) return;
+        if (coverPause > 0) { coverPause--; return; }
+        var cover = CoveredBy();
+        if (cover == null && NativePlacement.IsTopmost(this)) { coveredStreak = 0; return; }
+        if (coveredStreak++ == 0)
+            host.Log($"Siempre visible: barra {BarId} {(cover == null ? "estado perdido" : "tapada por " + cover)}: se vuelve a subir");
+        try { NativePlacement.SetTopmost(this, true); }
+        catch (System.ComponentModel.Win32Exception ex) { host.Log($"Siempre visible: error Win32 {ex.NativeErrorCode}"); }
+        // A window that keeps climbing back would flicker against the bar: back off for 150 checks (30 s).
+        if (coveredStreak >= 5) { coveredStreak = 0; coverPause = 150; host.Log($"Siempre visible: barra {BarId} pausa por competencia continua"); }
     }
     private void QueueReposition()
     {
@@ -272,6 +318,7 @@ public sealed partial class BarWindow : Window, IBarWindow
         Add(menu, "Abrir / crear barras…", host.ShowSelector);
         Add(menu, "Editar esta barra…", () => host.ShowEditor(BarId));
         Add(menu, "Home Assistant…", host.ShowHomeAssistantSetup);
+        Add(menu, "Avisos de esta barra…", () => host.ShowNotificationRules(this, barId: BarId));
         Add(menu, Config.Expanded ? "Contraer" : "Expandir", ToggleExpanded);
         Add(menu, Config.Orientation == BarOrientation.Horizontal ? "Orientación vertical" : "Orientación horizontal", () => { Config.Orientation = Config.Orientation == BarOrientation.Horizontal ? BarOrientation.Vertical : BarOrientation.Horizontal; Refresh(); host.ScheduleSave(); });
         var pin = new MenuItem { Header = "Siempre visible", IsCheckable = true, IsChecked = Config.AlwaysOnTop };

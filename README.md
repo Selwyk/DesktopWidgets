@@ -1,4 +1,4 @@
-# Desktop Widgets · 0.5.2
+# Desktop Widgets · 0.6.4
 
 Aplicación nativa Windows de barras flotantes independientes. Todas pueden abrir otras. Cerrar una conserva las demás y la bandeja. Audio de Windows y conexión con Home Assistant compartidos entre barras. Puedes mostrar luces, sensores, alarmas, eventos, televisores y lavadoras.
 
@@ -40,9 +40,9 @@ powershell -NoProfile -File ./scripts/Verify.ps1
 powershell -NoProfile -File ./scripts/Verify.ps1 -Package
 ```
 
-Ejecuta pruebas core, simulador REST/WebSocket en loopback y WPF con ventanas invisibles. Genera resultados, renders y métricas bajo `artifacts/v052/`. El ejecutor de protocolo necesita el runtime ASP.NET Core 10 incluido con el SDK. La aplicación requiere Desktop Runtime 10. La suite reproduce clips sintéticos a volumen bajo y consulta Core Audio en modo de solo lectura. El ejecutor devuelve un código distinto de cero en caso de fallo.
+Ejecuta pruebas core, simulador REST/WebSocket en loopback y WPF con ventanas invisibles. Genera resultados, renders y métricas bajo `artifacts/v064/`. El ejecutor de protocolo necesita el runtime ASP.NET Core 10 incluido con el SDK. La aplicación requiere Desktop Runtime 10. La suite reproduce clips sintéticos a volumen bajo y consulta Core Audio en modo de solo lectura. El ejecutor devuelve un código distinto de cero en caso de fallo.
 
-`-Package` genera localmente `artifacts/DesktopWidgets-0.5.2-win-x64.zip` y `artifacts/publish/v0.5.2-win-x64/`. Extrae el ZIP completo con la carpeta `Sounds` y ejecuta `DesktopWidgets.exe` con el runtime indicado.
+`-Package` genera localmente `artifacts/DesktopWidgets-0.6.4-win-x64.zip` y `artifacts/publish/v0.6.4-win-x64/`. Extrae el ZIP completo con la carpeta `Sounds` y ejecuta `DesktopWidgets.exe` con el runtime indicado.
 
 El ZIP utiliza una lista cerrada de archivos de ejecución, sonidos y documentación de producto. Excluye símbolos de depuración, configuración personal, informes locales y otros archivos regenerables. El código fuente no incluye los directorios `bin`, `obj`, `artifacts` ni los expedientes locales de `work`.
 
@@ -60,9 +60,31 @@ Los televisores y las lavadoras también son de solo lectura. En el editor, sele
 
 ### Avisos de entidades
 
-En **Editor → Home Assistant → Avisos de entidades…**, elige la entidad y configura su condición. Usa **Añadir regla** para dar efectos distintos a transiciones de la misma entidad. Puedes activar cada regla, elegir uno de los cuatro sonidos incluidos o un WAV/MP3 local y configurar el parpadeo. **Probar sonido** y **Probar parpadeo** permiten ajustar los efectos desde el editor. El parpadeo aparece en los indicadores visibles de la entidad. Para pausar los avisos automáticos y cancelar los efectos activos, desmarca **Activar avisos de Desktop Widgets** y guarda.
+En el editor de barras, pulsa la **campana** de un elemento Home Assistant para abrir directamente sus reglas. Funciona en ambas vistas y conserva los cambios de la barra sin guardar. El tooltip distingue **Sin reglas**, **Desactivadas** y el número de reglas activas y totales. El contador de luces permite elegir entre sus integrantes; el módulo de conexión no representa una entidad y tiene la campana deshabilitada.
+
+**Avisos de entidades…** está disponible en la configuración de Home Assistant y en la bandeja. Desde el editor o el menú de una barra, comienza en **En esta barra**, con la unión de ambas vistas sin duplicados. Desde la configuración general comienza en **En mis barras**, con las entidades de todas las barras. **Otras entidades → Buscar entidad…** reutiliza el selector jerárquico para configurar avisos sin añadir indicadores. Puedes buscar por nombre o `entity_id` dentro del ámbito. **Con avisos configurados** muestra todas las entidades con reglas, incluidas las desactivadas, sin indicador o no encontradas; al quitar el filtro se recupera el ámbito anterior.
+
+Usa **Añadir regla** para dar efectos distintos a transiciones de la misma entidad. Puedes activar cada regla, elegir uno de los cuatro sonidos incluidos o un WAV/MP3 local y configurar el parpadeo. **Guardar** aplica los cambios globalmente a todos los accesos; cerrar sin guardar los descarta. Añadir un indicador no crea avisos y quitarlo o borrar una barra conserva sus reglas. Una entidad ausente permanece editable como **No encontrada** o **Entidad no disponible**.
+
+**Probar sonido** y **Probar parpadeo** permiten ajustar los efectos desde el editor. El parpadeo aparece en los indicadores visibles de la entidad; las reglas sin indicador también pueden generar sonido. Para pausar los avisos automáticos y cancelar los efectos activos, desmarca **Activar avisos de Desktop Widgets** y guarda. La pausa global se refleja en el recuento de reglas activas.
 
 El intervalo mínimo predeterminado es de 5 segundos por regla. El parpadeo inicial dura 3 segundos con ciclos de 800 ms. Los sonidos se reproducen de uno en uno. Una prioridad superior puede interrumpir la anterior y los avisos omitidos no se encolan. Conserva el archivo personalizado en la ubicación elegida para que siga disponible después de reiniciar.
+
+### Proxmox y sistemas supervisados
+
+En el editor de barras, elige las vistas de destino y pulsa **Monitorización → Proxmox…**. Selecciona un dispositivo detectado o utiliza **Elegir estado manualmente…** con el selector jerárquico. Confirma si es un nodo, VM QEMU o LXC y qué entidad representa su estado. Si hay varios estados o fuentes de una métrica, selecciona el correcto. Los vínculos proceden del dispositivo y las claves semánticas del registro, nunca de nombres parecidos.
+
+CPU, memoria, disco, uptime e información de copias son opcionales. Una métrica vinculada se muestra cuando es válida. Las fuentes con `%` se conservan como porcentajes; una fracción sin unidad solo se convierte si confirmas explícitamente que expresa 0–1. Los tamaños mantienen su unidad. Una copia «en curso» no acredita que la anterior haya terminado correctamente.
+
+Un nodo puede resumir sus **sistemas seleccionados** y mostrar una lista en la vista expandida. Seleccionar huéspedes no añade todos sus sensores como indicadores independientes. También puedes añadir cada VM o LXC por separado. Cada vista conserva su presentación, alias, colores y métrica compacta; usa **Configurar dispositivo…** para editar los vínculos globales. Elige una sola fuente de estado por sistema; se reutiliza en sus demás indicadores.
+
+Cada sistema tiene una expectativa: **solo informar** (predeterminada), **debe estar encendida** o **debe estar apagada**. En la lista del nodo puedes configurar la expectativa y la espera de cada huésped. Una parada prevista no se califica como incidencia. Esto no cambia el estado real de la máquina ni crea reglas automáticamente.
+
+Los ámbitos de avisos de barras incluyen también los huéspedes seleccionados en el nodo, aunque no tengan un indicador individual. Su configuración permanece accesible al quitar el indicador del nodo mediante **Con avisos configurados**.
+
+Tras guardar, abre la campana y elige una condición **confirmada**: parada o inicio inesperado según la expectativa, pérdida de disponibilidad, nodo sin respuesta o recuperación de una incidencia confirmada. La espera configurable de 1–3600 segundos (30 de inicio) filtra pérdidas breves. Las reglas anteriores de estado/disponibilidad conservan su comportamiento sin esta espera. Se reutilizan sonidos, parpadeos, prioridades e intervalos; las reglas sobreviven al borrado de indicadores y barras.
+
+Una VM con sensor binario solo distingue ejecución y parada. Pausa y suspensión solo se muestran si el estado textual lo expresa. **No disponible**, **estado desconocido** y **conexión HA perdida** no demuestran una caída física. La primera carga y cada reconexión establecen una referencia silenciosa; la aplicación no reconstruye incidentes ocurridos mientras estaba cerrada. No ofrece acciones de control, históricos ni umbrales de métricas en esta entrega. [Guía de Proxmox](docs/HOME-ASSISTANT.md#proxmox).
 
 ## Alcance de las pruebas
 

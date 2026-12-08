@@ -26,3 +26,26 @@ Referencias oficiales consultadas: [Core Audio endpoints](https://learn.microsof
 - Pruebas técnicas con simulador local, WPF, DPAPI y lectura de Core Audio. La guía de Home Assistant incluye cuatro comprobaciones breves para cada instalación real.
 
 Referencias: [WebSocket oficial](https://developers.home-assistant.io/docs/api/websocket/), [REST oficial](https://developers.home-assistant.io/docs/api/rest/), [capacidad de luces](https://developers.home-assistant.io/docs/core/entity/light/), [DPAPI](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata).
+
+## DW-005.3 — 2026-11-22
+
+- Los avisos se navegan por entidades relevantes y se editan en el formulario existente. Se conserva el esquema V6 y la independencia respecto a las barras: eliminar un indicador o una barra nunca elimina sus reglas.
+- Una campana abre la entidad directamente, con las mismas reglas desde cualquier vista o barra. El contador ofrece sus miembros; la conexión no tiene una entidad propia. Los borradores de barras se usan para el ámbito contextual sin persistirlos al guardar avisos.
+- El filtro «Con avisos configurados» es global y recuerda el ámbito al desactivarse. Incluye reglas desactivadas y entidades ausentes. «Otras entidades» reutiliza el selector jerárquico y muestra selecciones explícitas y reglas sin indicador, evitando otro catálogo completo.
+- Un único diálogo conserva los borradores entre accesos. Guardar avisa a todos los editores solo después del éxito; los cambios de disponibilidad no reemplazan los campos en edición. No se cambia el motor de eventos, las prioridades ni las rutas de credenciales.
+
+## DW-006 — 2026-11-22
+
+- Monitorización de Proxmox exclusivamente mediante el proveedor HA compartido. Se amplían perfiles compuestos, registro, presentación y señales existentes; no se incorpora otro transporte ni acciones de administración.
+- Relaciones por dispositivo/padre y funciones por claves de integración. Se admiten los metadatos oficiales y custom reconocidos. La coincidencia de nombres no crea asociaciones. Un candidato ambiguo requiere elección explícita y cada dispositivo conserva una fuente global de estado.
+- «Solo informar» es la expectativa inicial y nunca crea reglas. Las expectativas y vínculos se comparten; alias, colores y métrica compacta se configuran por indicador y vista. Una máquina detenida de forma prevista no es un error.
+- Las incidencias de sistemas se confirman con espera local configurable y reloj monotónico antes de alimentar el motor global. Se conservan las reglas anteriores, su intervalo y los efectos. La pérdida de HA no genera una caída física, y la base inicial/reconectada es silenciosa.
+- Se conserva V6 con campos opcionales, sin migración destructiva. CPU/memoria/disco se presentan con unidades verificables; los umbrales quedan como ampliación posterior. No se habilitan entidades, no se consulta Proxmox directamente y no se registra historia mientras la aplicación está cerrada.
+
+Referencias de semántica: [integración oficial](https://www.home-assistant.io/integrations/proxmoxve/), [entidades oficiales](https://github.com/home-assistant/core/blob/dev/homeassistant/components/proxmoxve/entity.py), [integración custom](https://github.com/dougiteixeira/proxmoxve), [claves de sensores custom](https://github.com/dougiteixeira/proxmoxve/blob/master/custom_components/proxmoxve/sensor.py).
+
+## DW-006.2 — 2026-12-08
+
+- La instantánea inicial se pide por WebSocket (`get_states`). Con una entidad no serializable, Home Assistant la omite en esa respuesta, mientras que `GET /api/states` falla entero y dejaba la aplicación sin entidades. REST se mantiene solo para las acciones de iluminación.
+- Los fallos de conexión se anotan en `errors.log` una vez por causa, más la recuperación. Solo se escriben mensajes propios o el tipo de excepción, nunca token, dirección ni estados.
+- Se reconoce el dominio `proxmoxve_custom` (integración custom 6.0+) igual que `proxmoxve`.

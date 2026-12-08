@@ -15,6 +15,7 @@ public sealed partial class BarWindow
     }
     private FrameworkElement CompactHomeAssistant(WidgetInstance widget)
     {
+        if (widget.Type == WidgetCatalog.Proxmox) return SystemIndicator(widget, expanded: false);
         if (widget.Type == WidgetCatalog.HomeEntity) return EntityIndicator(widget, expanded: false);
         var icon = new TextBlock { FontFamily = IconFont, FontSize = 16, VerticalAlignment = VerticalAlignment.Center };
         var text = new TextBlock { FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 120, Margin = new Thickness(4, 0, 0, 0) };
@@ -77,6 +78,7 @@ public sealed partial class BarWindow
     }
     private FrameworkElement ExpandedHomeAssistant(WidgetInstance widget)
     {
+        if (widget.Type == WidgetCatalog.Proxmox) return SystemIndicator(widget, expanded: true);
         if (widget.Type == WidgetCatalog.HomeEntity) return EntityIndicator(widget, expanded: true);
         if (widget.Type != WidgetCatalog.Light)
         {

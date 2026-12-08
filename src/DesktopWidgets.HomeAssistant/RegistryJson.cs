@@ -22,12 +22,14 @@ public static class RegistryJson
                 if (id == null || HomeEntityCatalog.Domain(id) == null) continue;
                 if (value.TryGetProperty("disabled_by", out var disabled) && disabled.ValueKind != JsonValueKind.Null) continue;
                 entities[id] = new(id, Text(value, "ai") ?? Text(value, "area_id"), Text(value, "di") ?? Text(value, "device_id"),
-                    Text(value, "pl") ?? Text(value, "platform"), Text(value, "en") ?? Text(value, "name") ?? Text(value, "original_name"));
+                    Text(value, "pl") ?? Text(value, "platform"), Text(value, "en") ?? Text(value, "name") ?? Text(value, "original_name"),
+                    Text(value, "translation_key"), Text(value, "unique_id"));
             }
         if (deviceResult is { ValueKind: JsonValueKind.Array } deviceArray)
             foreach (var value in deviceArray.EnumerateArray())
                 if (Text(value, "id") is { } id)
-                    devices[id] = new(id, Text(value, "area_id"), Text(value, "name_by_user") ?? Text(value, "name"), Text(value, "parent_device_id"));
+                    devices[id] = new(id, Text(value, "area_id"), Text(value, "name_by_user") ?? Text(value, "name"),
+                        Text(value, "via_device_id") ?? Text(value, "parent_device_id"), Text(value, "model"));
         if (areaResult is { ValueKind: JsonValueKind.Array } areaArray)
             foreach (var value in areaArray.EnumerateArray())
                 if (Text(value, "area_id") is { } id && Text(value, "name") is { } name) areas[id] = new(id, name);

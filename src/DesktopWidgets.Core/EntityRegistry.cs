@@ -2,8 +2,9 @@ using System.Collections.Immutable;
 
 namespace DesktopWidgets.Core;
 
-public sealed record RegistryEntity(string Id, string? AreaId, string? DeviceId, string? Integration, string? Name);
-public sealed record RegistryDevice(string Id, string? AreaId, string? Name, string? ParentId = null);
+public sealed record RegistryEntity(string Id, string? AreaId, string? DeviceId, string? Integration, string? Name,
+    string? TranslationKey = null, string? UniqueId = null);
+public sealed record RegistryDevice(string Id, string? AreaId, string? Name, string? ParentId = null, string? Model = null);
 public sealed record RegistryArea(string Id, string Name);
 public sealed record EntityRegistryCatalog
 {

@@ -393,6 +393,8 @@ Test("V3 profile rolls back byte-for-byte and V4 saves separate alarm and door r
 DeviceTests.Register(Test, PathForTest);
 UxFixTests.Register(Test, PathForTest);
 HierarchyTests.Register(Test);
+NotificationNavigationTests.Register(Test, PathForTest);
+ProxmoxTests.Register(Test, PathForTest);
 var failed = 0;
 foreach (var (name, action) in tests)
 {

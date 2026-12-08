@@ -1,4 +1,5 @@
 using System.Net;
+using System.Collections.Immutable;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.WebSockets;
@@ -170,17 +171,17 @@ public sealed class HomeAssistantSession : IHomeAssistantSession
                 throw new HomeAssistantException(HomeAssistantFailure.Authentication, "Home Assistant no permite recibir estados con este token.");
             break;
         }
-        // Subscribe first: state changes during the REST snapshot remain queued on the socket.
-        using var response = await http.GetAsync("api/states", HttpCompletionOption.ResponseHeadersRead, handshake.Token).ConfigureAwait(false);
-        CheckResponse(response);
-        using var document = await ReadResponseAsync(response, handshake.Token).ConfigureAwait(false);
-        if (document.RootElement.ValueKind != JsonValueKind.Array) throw Protocol();
+        // Subscribe first: state changes during the snapshot are buffered while it is awaited.
+        // get_states, not GET /api/states: HA omits an unserializable state here, while REST fails as a whole.
+        var states = await QueryAsync("get_states", handshake.Token).ConfigureAwait(false)
+            ?? throw new HomeAssistantException(HomeAssistantFailure.Rejected, "Home Assistant no entregó la lista de estados.");
+        if (states.ValueKind != JsonValueKind.Array) throw Protocol();
         foreach (var eventType in new[] { "entity_registry_updated", "device_registry_updated", "area_registry_updated" })
             await QueryAsync("subscribe_events", handshake.Token, eventType).ConfigureAwait(false);
         var registry = await ReadRegistryAsync(handshake.Token).ConfigureAwait(false);
         return new(
-            document.RootElement.EnumerateArray().Select(HomeAssistantJson.ParseLight).OfType<HomeAssistantLight>().ToArray(),
-            document.RootElement.EnumerateArray().Select(x => HomeAssistantJson.ParseObservation(x)).OfType<EntityObservation>().ToArray()) { Registry = registry };
+            states.EnumerateArray().Select(HomeAssistantJson.ParseLight).OfType<HomeAssistantLight>().ToArray(),
+            states.EnumerateArray().Select(x => HomeAssistantJson.ParseObservation(x)).OfType<EntityObservation>().ToArray()) { Registry = registry };
     }
     private async Task<EntityRegistryCatalog> ReadRegistryAsync(CancellationToken ct)
     {
@@ -189,11 +190,28 @@ public sealed class HomeAssistantSession : IHomeAssistantSession
         ct = deadline.Token;
         registryDirty = false;
         var entities = await QueryAsync("config/entity_registry/list_for_display", ct).ConfigureAwait(false);
+        var displaySupported = entities != null;
         // Older HA versions may only implement the full list. Both commands are read-only.
         entities ??= await QueryAsync("config/entity_registry/list", ct).ConfigureAwait(false);
+        // Proxmox discovery needs semantic registry keys; never derive metric roles from entity names.
+        JsonElement? detailed = null;
+        if (displaySupported && RegistryJson.Parse(entities, null, null).Entities.Values.Any(entity => ProxmoxSystems.IsIntegration(entity.Integration)))
+        {
+            detailed = await QueryAsync("config/entity_registry/list", ct).ConfigureAwait(false);
+        }
         var devices = await QueryAsync("config/device_registry/list", ct).ConfigureAwait(false);
         var areas = await QueryAsync("config/area_registry/list", ct).ConfigureAwait(false);
-        return RegistryJson.Parse(entities, devices, areas);
+        var catalog = RegistryJson.Parse(entities, devices, areas);
+        if (detailed?.ValueKind == JsonValueKind.Array)
+        {
+            var enriched = catalog.Entities.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+            foreach (var (id, entity) in RegistryJson.Parse(detailed, null, null).Entities)
+                if (ProxmoxSystems.IsIntegration(entity.Integration)) enriched[id] = enriched.TryGetValue(id, out var display)
+                    ? display with { TranslationKey = entity.TranslationKey, UniqueId = entity.UniqueId,
+                        DeviceId = display.DeviceId ?? entity.DeviceId, Name = display.Name ?? entity.Name } : entity;
+            catalog = catalog with { Entities = enriched.ToImmutableDictionary(StringComparer.Ordinal) };
+        }
+        return catalog;
     }
     private async Task<JsonElement?> QueryAsync(string type, CancellationToken ct, string? eventType = null)
     {

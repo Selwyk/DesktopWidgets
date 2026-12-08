@@ -39,7 +39,9 @@ public sealed class HomeAssistantSetupWindow : Window
             }
             finally { save.IsEnabled = true; }
         };
-        root.Children.Add(save); root.Children.Add(status);
+        root.Children.Add(save);
+        root.Children.Add(BarWindow.Button("Avisos de entidades…", "Configurar avisos generales", () => host.ShowNotificationRules(this)));
+        root.Children.Add(status);
         Content = new ScrollViewer { Content = root, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         host.HomeAssistant.Changed += OnChanged;
         Closed += (_, _) => host.HomeAssistant.Changed -= OnChanged;

@@ -4,11 +4,12 @@ public sealed record HomeDeviceReading(EntityObservation Observation, bool IsWas
     DateTimeOffset? PowerChangedAt = null, bool PowerFromLink = false, string? Course = null, string? Error = null,
     DeviceTime Remaining = default, DateTimeOffset? RemainingReadAt = null, TimeSpan? Total = null,
     DateTimeOffset? ExpectedEnd = null, DateTimeOffset? ExpectedEndReadAt = null, DateTimeOffset? CompletionAt = null,
-    int FreshMinutes = HomeDeviceProfile.DefaultFreshMinutes);
+    int FreshMinutes = HomeDeviceProfile.DefaultFreshMinutes, SystemReading? System = null);
 
 // Runs alongside the event engine on the same serialized feed. Only projections emit device occurrences.
-public sealed class HomeDeviceProjection
+public sealed class HomeDeviceProjection(TimeProvider? timeProvider = null)
 {
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     public const string PowerOn = "power_on", PowerOff = "power_off", CycleCompleted = "cycle_completed", DeviceError = "device_error";
     private readonly Dictionary<string, EntityObservation> raw = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DeviceTrack> devices = new(StringComparer.Ordinal);
@@ -38,6 +39,8 @@ public sealed class HomeDeviceProjection
     private static bool Equivalent(HomeDeviceProfile? before, HomeDeviceProfile? after) =>
         before == after || (before != null && after != null && before.Kind == after.Kind
             && before.FreshMinutes == after.FreshMinutes && before.CompletionEventType == after.CompletionEventType
+            && before.ExpectedState == after.ExpectedState && before.ConfirmationSeconds == after.ConfirmationSeconds
+            && before.Members.SequenceEqual(after.Members) && before.FractionMetrics.SequenceEqual(after.FractionMetrics)
             && before.Links.Count == after.Links.Count && before.Links.All(pair => after.Links.GetValueOrDefault(pair.Key) == pair.Value));
 
     public IReadOnlyList<EntityFeed> Apply(EntityFeed feed)
@@ -68,7 +71,7 @@ public sealed class HomeDeviceProjection
     private EntityBaseline Baseline() => new(raw.Values.Select(observation =>
         devices.GetValueOrDefault(observation.EntityId)?.Reading.Observation ?? observation).ToArray());
 
-    public static bool UsesWasher(HomeDeviceProfile? profile, EntityObservation? observation) => profile?.Kind != HomeDeviceKind.Sensor
+    public static bool UsesWasher(HomeDeviceProfile? profile, EntityObservation? observation) => !HomeDeviceProfile.IsSystem(profile?.Kind ?? HomeDeviceKind.Automatic) && profile?.Kind != HomeDeviceKind.Sensor
         && (profile?.Kind == HomeDeviceKind.Washer || profile?.Links.Count > 0 || Get(observation, "icon") == "mdi:washing-machine");
 
     public static string? Get(EntityObservation? observation, string key) => observation?.Details?.Attributes?.GetValueOrDefault(key);
@@ -82,16 +85,60 @@ public sealed class HomeDeviceProjection
         var previous = devices.GetValueOrDefault(id);
         var domain = HomeEntityCatalog.Domain(id);
         var washer = domain == EntityDomain.Sensor && (UsesWasher(profile, main) || previous?.Reading.IsWasher == true);
-        if (domain != EntityDomain.MediaPlayer && !washer) return main;
+        var system = profile != null && HomeDeviceProfile.IsSystem(profile.Kind);
+        if (!system && domain != EntityDomain.MediaPlayer && !washer) return main;
 
         var revision = update.UpdatedAt;
         if (previous != null && revision <= previous.Reading.Observation.UpdatedAt)
             revision = previous.Reading.Observation.UpdatedAt.AddTicks(1);
         var observation = main with { UpdatedAt = revision, Occurrence = null };
-        var track = washer ? ProjectWasher(profile, main, update, observation, previous, baseline)
+        var track = system ? ProjectSystem(profile!, observation, previous, baseline)
+            : washer ? ProjectWasher(profile, main, update, observation, previous, baseline)
             : ProjectMedia(profile, main, update, observation, previous, baseline);
         devices[id] = track;
         return track.Reading.Observation;
+    }
+
+    // Local confirmation only: no network polling or history. Disconnect/baseline discards pending incidents.
+    public IReadOnlyList<EntityFeed> Tick()
+    {
+        if (!ready) return [];
+        var feeds = new List<EntityFeed>();
+        foreach (var profile in profiles.Values.Where(profile => HomeDeviceProfile.IsSystem(profile.Kind)))
+        {
+            if (devices.GetValueOrDefault(profile.EntityId)?.PendingSince is not { } since
+                || clock.GetElapsedTime(since).TotalSeconds < profile.ConfirmationSeconds
+                || !raw.TryGetValue(profile.EntityId, out var main)) continue;
+            var observation = Recompute(main, main with { UpdatedAt = clock.GetUtcNow() });
+            if (observation.Occurrence != null) feeds.Add(new EntityUpdate(observation));
+        }
+        return feeds;
+    }
+
+    private DeviceTrack ProjectSystem(HomeDeviceProfile profile, EntityObservation projected, DeviceTrack? previous, bool baseline)
+    {
+        var reading = ProxmoxSystems.Read(profile, raw, clock.GetUtcNow());
+        var signal = ProxmoxSystems.Incident(profile, reading.State);
+        var pending = previous?.PendingSignal;
+        var since = previous?.PendingSince;
+        var confirmed = previous?.Confirmed == true;
+        var suppressed = previous?.Suppressed == true;
+        if (baseline || previous == null) { suppressed = signal != null; pending = null; since = null; confirmed = false; }
+        else if (reading.State == SystemRunState.Unknown) { pending = null; since = null; }
+        else if (signal == null)
+        {
+            if (confirmed) projected = Signal(projected, ProxmoxSystems.Recovered);
+            pending = null; since = null; confirmed = suppressed = false;
+        }
+        else if (!suppressed && !confirmed)
+        {
+            if (pending != signal) { pending = signal; since = clock.GetTimestamp(); }
+            if (since is { } start && clock.GetElapsedTime(start).TotalSeconds >= profile.ConfirmationSeconds)
+            {
+                projected = Signal(projected, signal); confirmed = true; pending = null; since = null;
+            }
+        }
+        return new(new(projected, IsWasher: false, System: reading), PendingSignal: pending, PendingSince: since, Confirmed: confirmed, Suppressed: suppressed);
     }
 
     private EntityObservation? Linked(HomeDeviceProfile? profile, DeviceRole role) =>
@@ -215,5 +262,6 @@ public sealed class HomeDeviceProjection
     private sealed record DeviceTrack(HomeDeviceReading Reading, string? Run = null, bool Running = false,
         bool MainAvailable = false, bool? BoundFinish = null, bool? AttrFinish = null, bool EventAvailable = false,
         DateTimeOffset? LastCompletionEvent = null, bool Latched = false, bool Error = false, string? RemainingSource = null,
-        bool? BoundPower = null, bool HasObservedRun = false, DateTimeOffset? CycleStart = null);
+        bool? BoundPower = null, bool HasObservedRun = false, DateTimeOffset? CycleStart = null,
+        string? PendingSignal = null, long? PendingSince = null, bool Confirmed = false, bool Suppressed = false);
 }

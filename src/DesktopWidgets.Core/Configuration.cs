@@ -101,6 +101,7 @@ public static class ConfigurationJson
 public sealed record WidgetDefinition(string Type, string Name, string ProviderId, string Description);
 public static class WidgetCatalog
 {
+    public const string Proxmox = "HomeAssistant.Proxmox";
     public const string Volume = "audio.output.volume", Device = "audio.output.device", Microphone = "audio.input.mute";
     public const string Light = "HomeAssistant.Light", LightCount = "HomeAssistant.LightCount", ConnectionStatus = "HomeAssistant.ConnectionStatus";
     public const string HomeEntity = "HomeAssistant.Entity";
@@ -111,7 +112,8 @@ public static class WidgetCatalog
         new(Light, "Luz individual", "homeassistant", "Entidad light.* de Home Assistant"),
         new(LightCount, "Contador de luces", "homeassistant", "Encendidas respecto al conjunto elegido"),
         new(ConnectionStatus, "Conexión Home Assistant", "homeassistant", "Estado de la conexión compartida"),
-        new(HomeEntity, "Entidad de solo lectura", "homeassistant", "Sensor, alarma, evento o reproductor de Home Assistant")];
+        new(HomeEntity, "Entidad de solo lectura", "homeassistant", "Sensor, alarma, evento o reproductor de Home Assistant"),
+        new(Proxmox, "Monitorización · Proxmox", "homeassistant", "Nodo, VM o LXC de solo lectura mediante Home Assistant")];
     public static WidgetDefinition? Find(string type) => All.FirstOrDefault(x => x.Type == type);
     public static bool IsHomeAssistant(string type) => Find(type)?.ProviderId == "homeassistant";
     public static WidgetPresentation ResolvePresentation(WidgetInstance widget) => widget.Presentation != WidgetPresentation.Auto ? widget.Presentation : widget.Type is Light or HomeEntity ? WidgetPresentation.IconOnly : WidgetPresentation.IconAndValue;

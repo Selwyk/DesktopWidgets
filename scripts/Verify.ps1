@@ -7,7 +7,7 @@ try {
     $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
     $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
     $env:DOTNET_CLI_HOME = Join-Path $repo '.tools/dotnet'
-    $evidenceRoot = Join-Path $repo 'artifacts/v052'
+    $evidenceRoot = Join-Path $repo 'artifacts/v064'
     New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
     dotnet build DesktopWidgets.sln -c Release -m:1 -nr:false 2>&1 | Tee-Object "$evidenceRoot/build.txt"
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }

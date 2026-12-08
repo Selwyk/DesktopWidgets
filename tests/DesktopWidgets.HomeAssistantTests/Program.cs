@@ -250,18 +250,36 @@ Test("WS token rejection stops automatic retry", async () =>
     Assert(fixture.Connections == 1, $"Expected one auth attempt, got {fixture.Connections}");
     Assert(p.State.Lights.Count == 0 && !p.State.Error!.Contains(FakeHomeAssistant.Token));
 });
-Test("REST unauthorized and subscription refusal are visible", async () =>
+Test("subscription refusal is visible", async () =>
 {
-    await using var fixture = await FakeHomeAssistant.StartAsync(); fixture.RestUnauthorized = true; using var p = Provider();
-    await Configure(p, fixture); await Until(() => p.State.Connection == HomeAssistantConnectionState.AuthenticationFailed);
-    fixture.RestUnauthorized = false; fixture.RejectSubscription = true;
+    await using var fixture = await FakeHomeAssistant.StartAsync(); fixture.RejectSubscription = true; using var p = Provider();
     await Configure(p, fixture); await Until(() => p.State.Connection == HomeAssistantConnectionState.AuthenticationFailed); Assert(p.State.Lights.Count == 0);
 });
-Test("REST redirects are blocked before credentials can follow", async () =>
+Test("snapshot comes from the WebSocket even when REST states fails", async () =>
 {
-    await using var fixture = await FakeHomeAssistant.StartAsync(); fixture.RedirectSnapshot = true; using var p = Provider();
-    await Configure(p, fixture); await Until(() => p.State.Connection == HomeAssistantConnectionState.Reconnecting && p.State.Error?.Contains("Redirección") == true);
-    Assert(fixture.TrapHits == 0 && p.State.Lights.Count == 0);
+    await using var fixture = await FakeHomeAssistant.StartAsync(); using var p = Provider();
+    await Configure(p, fixture); await Until(() => p.State.Connection == HomeAssistantConnectionState.Connected);
+    Assert(p.State.Lights.Count == 2 && p.State.Entities.ContainsKey("sensor.fake"));
+    Assert(fixture.RestSnapshots == 0 && fixture.Commands.Count(c => c == "get_states") == 1);
+});
+Test("connection failures are logged once per cause and once on recovery without secrets", async () =>
+{
+    await using var fixture = await FakeHomeAssistant.StartAsync(); fixture.RejectStates = true;
+    var lines = new ConcurrentQueue<string>();
+    using var p = new HomeAssistantProvider(retryDelay: _ => TimeSpan.FromMilliseconds(50), log: lines.Enqueue);
+    await Configure(p, fixture); await Until(() => fixture.Connections >= 3);
+    Assert(lines.Count == 1 && p.State.Lights.Count == 0 && p.State.Error?.Contains("lista de estados") == true);
+    fixture.RejectStates = false;
+    await Until(() => p.State.Connection == HomeAssistantConnectionState.Connected && lines.Count == 2);
+    Assert(lines.All(line => line.StartsWith("Home Assistant: ", StringComparison.Ordinal)
+        && !line.Contains(FakeHomeAssistant.Token) && !line.Contains(fixture.Address.Authority)));
+    Assert(lines.Last().EndsWith("restablecida", StringComparison.Ordinal));
+});
+Test("REST service redirects are blocked before credentials can follow", async () =>
+{
+    await using var fixture = await FakeHomeAssistant.StartAsync(); fixture.ServiceMode = "redirect"; using var p = Provider();
+    await Configure(p, fixture); await Until(() => p.State.Connection == HomeAssistantConnectionState.Connected);
+    Assert(!(await p.ToggleAsync("light.desk")).Success && fixture.TrapHits == 0 && Desk(p).Power == LightPowerState.Off);
 });
 Test("WS handshake redirects are also blocked", async () =>
 {

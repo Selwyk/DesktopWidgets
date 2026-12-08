@@ -9,6 +9,7 @@ public sealed class NotificationEffects : IDisposable
     private readonly Action<string> log;
     private readonly SoundPlayback sound;
     private readonly DispatcherTimer timer;
+    private readonly DispatcherTimer confirmationTimer;
     private readonly EntityEventEngine engine = new();
     private readonly HomeDeviceProjection devices = new();
     private readonly object gate = new();
@@ -26,6 +27,8 @@ public sealed class NotificationEffects : IDisposable
         sound = new(dispatcher);
         timer = new(DispatcherPriority.Background, dispatcher) { Interval = TimeSpan.FromMilliseconds(50) };
         timer.Tick += OnTick;
+        confirmationTimer = new(DispatcherPriority.Background, dispatcher) { Interval = TimeSpan.FromSeconds(1) };
+        confirmationTimer.Tick += OnConfirmationTick;
         if (source != null) source.EntityFeedChanged += OnFeed;
     }
 
@@ -39,6 +42,7 @@ public sealed class NotificationEffects : IDisposable
             pending.Clear();
         }
         ResetEffects();
+        confirmationTimer.IsEnabled = configuration.HomeDevices.Any(profile => HomeDeviceProfile.IsSystem(profile.Kind));
     }
 
     private void OnFeed(EntityFeed feed)
@@ -55,22 +59,35 @@ public sealed class NotificationEffects : IDisposable
             else if (responses.Length == 0) return;
             else
             {
-                foreach (var rule in responses)
-                {
-                    var effects = pending.GetValueOrDefault(rule.EntityId);
-                    if (rule.Sound is { Source: not NotificationSound.Off, Volume: > 0 }
-                        && (effects.Sound == null || rule.Priority >= effects.Sound.Priority))
-                        effects.Sound = rule;
-                    if (rule.Blink is { Enabled: true } && (effects.Blink == null || rule.Priority >= effects.Blink.Priority))
-                        effects.Blink = rule;
-                    pending[rule.EntityId] = effects;
-                }
+                QueueRules(responses);
             }
 
             if (queued || dispatcher.HasShutdownStarted) return;
             queued = true;
             dispatcher.BeginInvoke(Drain, DispatcherPriority.Background);
         }
+    }
+
+    private void QueueRules(IEnumerable<NotificationRule> rules)
+    {
+        foreach (var rule in rules)
+        {
+            var effects = pending.GetValueOrDefault(rule.EntityId);
+            if (rule.Sound is { Source: not NotificationSound.Off, Volume: > 0 }
+                && (effects.Sound == null || rule.Priority >= effects.Sound.Priority)) effects.Sound = rule;
+            if (rule.Blink is { Enabled: true } && (effects.Blink == null || rule.Priority >= effects.Blink.Priority)) effects.Blink = rule;
+            pending[rule.EntityId] = effects;
+        }
+    }
+
+    private void OnConfirmationTick(object? sender, EventArgs args)
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            QueueRules(devices.Tick().SelectMany(engine.Process));
+        }
+        Drain();
     }
 
     public HomeDeviceReading? ReadDevice(string id)
@@ -173,6 +190,7 @@ public sealed class NotificationEffects : IDisposable
         }
         ResetEffects();
         timer.Tick -= OnTick;
+        confirmationTimer.Stop(); confirmationTimer.Tick -= OnConfirmationTick;
         sound.Dispose();
         BlinkChanged = null;
     }

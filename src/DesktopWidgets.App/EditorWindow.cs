@@ -6,6 +6,7 @@ public sealed class EditorWindow : Window
 {
     private readonly AppHost host;
     private readonly Dictionary<Guid, BarConfiguration> drafts = [];
+    private readonly List<Action> notificationIndicators = [];
     private readonly ComboBox selection = new();
     private readonly ContentControl pane = new();
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
@@ -23,7 +24,10 @@ public sealed class EditorWindow : Window
         selection.SelectionChanged += (_, _) => { if (selection.SelectedItem is BarConfiguration bar) BuildPane(Draft(bar.Id)); };
         DockPanel.SetDock(selection, Dock.Top); root.Children.Add(selection);
         root.Children.Add(new ScrollViewer { Content = pane, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-        Content = root; Select(null);
+        Content = root;
+        host.NotificationSettingsChanged += UpdateNotificationIndicators;
+        Closed += (_, _) => { host.NotificationSettingsChanged -= UpdateNotificationIndicators; notificationIndicators.Clear(); };
+        Select(null);
     }
     private BarConfiguration Draft(Guid id)
     {
@@ -52,6 +56,7 @@ public sealed class EditorWindow : Window
     }
     private void BuildPane(BarConfiguration draft)
     {
+        notificationIndicators.Clear();
         var root = new StackPanel();
         root.Children.Add(new TextBlock { Text = "Nombre" });
         var name = new TextBox { Text = draft.Name, MaxLength = 80 }; AutomationProperties.SetName(name, "Nombre de barra");
@@ -70,9 +75,7 @@ public sealed class EditorWindow : Window
         haActions.Children.Add(BarWindow.Button("Conexión…", "Configurar Home Assistant", host.ShowHomeAssistantSetup));
         haActions.Children.Add(BarWindow.Button("Avisos de entidades…", "Configurar avisos de entidades", () =>
         {
-            var ids = drafts.Values.SelectMany(bar => bar.Compact.Concat(bar.ExpandedWidgets))
-                .Select(HomeAssistantWidgetSettings.GetIndicatorId).OfType<string>();
-            new NotificationRulesWindow(host, ids) { Owner = this }.ShowDialog();
+            host.ShowNotificationRules(this, EffectiveBars(), draft.Id);
         }));
         var target = new ComboBox { ItemsSource = new[] { "Ambas vistas", "Compacta", "Expandida" }, SelectedIndex = 0, MinWidth = 125, Margin = new Thickness(6, 0, 6, 0) };
         AutomationProperties.SetName(target, "Vistas para añadir entidades"); haActions.Children.Add(target);
@@ -87,9 +90,20 @@ public sealed class EditorWindow : Window
             for (var i = 0; i < lists.Length; i++) { lists[i].Clear(); lists[i].AddRange(updated[i]); }
             BuildPane(draft);
         }));
+        haActions.Children.Add(BarWindow.Button("Monitorización → Proxmox…", "Añadir monitorización Proxmox", () =>
+        {
+            var lists = target.SelectedIndex switch { 1 => new[] { draft.Compact }, 2 => new[] { draft.ExpandedWidgets }, _ => new[] { draft.Compact, draft.ExpandedWidgets } };
+            if (lists.Any(list => list.Count >= 20)) { status.Text = "Máximo 20 módulos por vista."; return; }
+            var widget = new WidgetInstance { Type = WidgetCatalog.Proxmox };
+            if (new ProxmoxWindow(host, widget) { Owner = this }.ShowDialog() != true) return;
+            foreach (var list in lists)
+                if (!list.Any(other => other.Type == WidgetCatalog.Proxmox && HomeAssistantWidgetSettings.GetIndicatorId(other) == HomeAssistantWidgetSettings.GetIndicatorId(widget)))
+                    list.Add(new() { Type = widget.Type, Alias = widget.Alias, Presentation = widget.Presentation, Settings = new(widget.Settings) });
+            BuildPane(draft);
+        }));
         ha.Children.Add(haActions); root.Children.Add(ha);
         var grid = new Grid(); grid.ColumnDefinitions.Add(new()); grid.ColumnDefinitions.Add(new());
-        var compact = ViewEditor("Vista compacta", draft.Compact, compactView: true); var expanded = ViewEditor("Vista expandida", draft.ExpandedWidgets, compactView: false);
+        var compact = ViewEditor("Vista compacta", draft.Compact, draft.Id, compactView: true); var expanded = ViewEditor("Vista expandida", draft.ExpandedWidgets, draft.Id, compactView: false);
         compact.Margin = new Thickness(0, 0, 10, 0); expanded.Margin = new Thickness(10, 0, 0, 0);
         Grid.SetColumn(expanded, 1); grid.Children.Add(compact); grid.Children.Add(expanded); root.Children.Add(grid);
         pane.Content = root;
@@ -101,11 +115,16 @@ public sealed class EditorWindow : Window
         if (widget.Type == WidgetCatalog.LightCount) label += " · " + HomeAssistantWidgetSettings.GetLightIds(widget).Count + " seleccionadas";
         return label + (widget.Alias.Length == 0 ? "" : " · " + widget.Alias);
     }
-    private FrameworkElement ViewEditor(string title, List<WidgetInstance> widgets, bool compactView)
+    private IReadOnlyList<BarConfiguration> EffectiveBars() => host.Manager.Configuration.Bars.Select(bar => drafts.GetValueOrDefault(bar.Id) ?? bar).ToArray();
+    private void UpdateNotificationIndicators() { foreach (var update in notificationIndicators) update(); }
+    private FrameworkElement ViewEditor(string title, List<WidgetInstance> widgets, Guid barId, bool compactView)
     {
         var root = new StackPanel();
         root.Children.Add(new TextBlock { Text = title, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 6) });
         var list = new ListBox { Height = 150 }; AutomationProperties.SetName(list, title + ": módulos y orden"); root.Children.Add(list);
+        var labels = new Dictionary<Guid, TextBlock>();
+        var alertRefreshers = new Dictionary<Guid, Action>();
+        notificationIndicators.Add(() => { foreach (var update in alertRefreshers.Values) update(); });
         var alias = new TextBox { MaxLength = 80, IsEnabled = false }; AutomationProperties.SetName(alias, title + ": alias de módulo");
         var presentation = new ComboBox { ItemsSource = new[] { "Automática", "Solo icono", "Icono y valor", "Solo valor" }, IsEnabled = false };
         AutomationProperties.SetName(presentation, title + ": presentación");
@@ -124,7 +143,13 @@ public sealed class EditorWindow : Window
         var configure = BarWindow.Button("Configurar dispositivo…", title + ": configurar dispositivo", () =>
         {
             if (Selected() is { } widget && HomeAssistantWidgetSettings.GetIndicatorId(widget) is { } id)
-                new HomeDeviceWindow(host, id) { Owner = this }.ShowDialog();
+            {
+                if (widget.Type == WidgetCatalog.Proxmox || host.Manager.Configuration.HomeDevices.Any(p => p.EntityId == id && HomeDeviceProfile.IsSystem(p.Kind)))
+                {
+                    if (new ProxmoxWindow(host, widget) { Owner = this }.ShowDialog() == true) Reload(list.SelectedIndex);
+                }
+                else new HomeDeviceWindow(host, id) { Owner = this }.ShowDialog();
+            }
         });
         var settingAlias = false;
         var colors = new StackPanel();
@@ -156,8 +181,35 @@ public sealed class EditorWindow : Window
         }
         void Reload(int selected)
         {
-            list.Items.Clear();
-            foreach (var widget in widgets) list.Items.Add(new ListBoxItem { Tag = widget, Content = WidgetLabel(widget) });
+            list.Items.Clear(); labels.Clear(); alertRefreshers.Clear();
+            foreach (var widget in widgets)
+            {
+                var row = new DockPanel { LastChildFill = true };
+                var ids = NotificationNavigation.EntityIds(widget);
+                if (ids.Count > 0 || WidgetCatalog.IsHomeAssistant(widget.Type))
+                {
+                    var icon = new TextBlock { Text = "🔔", FontSize = 13 };
+                    var button = BarWindow.Button(icon, title + ": avisos " + widget.Id, () => host.ShowNotificationRules(this, EffectiveBars(), barId, ids));
+                    button.IsEnabled = ids.Count > 0; ToolTipService.SetShowOnDisabled(button, true);
+                    button.Background = button.BorderBrush = Brushes.Transparent; button.Padding = new Thickness(3, 1, 3, 1);
+                    button.MinHeight = 22; button.Margin = new Thickness(4, 0, 0, 0);
+                    DockPanel.SetDock(button, Dock.Right); row.Children.Add(button);
+                    void Update()
+                    {
+                        var config = host.Manager.Configuration;
+                        var summary = NotificationNavigation.Summary(config.NotificationRules, ids, config.NotificationsEnabled);
+                        icon.Opacity = summary.Total == 0 ? 0.35 : summary.Active == 0 ? 0.6 : 1;
+                        icon.Foreground = summary.Active > 0 ? new SolidColorBrush(Color.FromRgb(100, 159, 198)) : Brushes.SlateGray;
+                        button.ToolTip = ids.Count == 0 ? "Este módulo no representa una entidad Home Assistant."
+                            : "Avisos · " + summary.Label + (ids.Count > 1 ? "\nLuces del contador: " + ids.Count : "\n" + ids[0]);
+                        AutomationProperties.SetItemStatus(button, summary.Label);
+                    }
+                    alertRefreshers[widget.Id] = Update; Update();
+                }
+                var label = new TextBlock { Text = WidgetLabel(widget), TextWrapping = TextWrapping.Wrap, ToolTip = WidgetLabel(widget) };
+                labels[widget.Id] = label; row.Children.Add(label);
+                list.Items.Add(new ListBoxItem { Tag = widget, Content = row, HorizontalContentAlignment = HorizontalAlignment.Stretch });
+            }
             list.SelectedIndex = Math.Clamp(selected, -1, list.Items.Count - 1);
         }
         WidgetInstance? Selected() => (list.SelectedItem as ListBoxItem)?.Tag as WidgetInstance;
@@ -172,7 +224,7 @@ public sealed class EditorWindow : Window
             entity.Visibility = widget?.Type is WidgetCatalog.Light or WidgetCatalog.LightCount or WidgetCatalog.HomeEntity ? Visibility.Visible : Visibility.Collapsed;
             var domain = widget == null ? null : HomeEntityCatalog.Domain(HomeAssistantWidgetSettings.GetIndicatorId(widget));
             var tv = domain == EntityDomain.MediaPlayer;
-            configure.Visibility = tv || domain == EntityDomain.Sensor ? Visibility.Visible : Visibility.Collapsed;
+            configure.Visibility = widget?.Type == WidgetCatalog.Proxmox || tv || domain == EntityDomain.Sensor ? Visibility.Visible : Visibility.Collapsed;
             showTime.Visibility = compactView && (tv || domain == EntityDomain.Sensor) ? Visibility.Visible : Visibility.Collapsed;
             showTime.IsChecked = widget?.Settings.GetValueOrDefault(DevicePresentation.ShowTimeSetting) == "true";
             colors.Visibility = tv || domain == EntityDomain.BinarySensor ? Visibility.Visible : Visibility.Collapsed;
@@ -200,6 +252,7 @@ public sealed class EditorWindow : Window
         {
             if (widgets.Count >= 20 || catalog.SelectedItem is not WidgetDefinition definition) return;
             var widget = new WidgetInstance { Type = definition.Type };
+            if (definition.Type == WidgetCatalog.Proxmox && new ProxmoxWindow(host, widget) { Owner = this }.ShowDialog() != true) return;
             if (definition.Type is WidgetCatalog.Light or WidgetCatalog.LightCount or WidgetCatalog.HomeEntity && !PickEntities(widget)) return;
             if (Duplicate(widget)) { status.Text = "Esta entidad ya está en la vista."; return; }
             widgets.Add(widget); Reload(widgets.Count - 1);
@@ -209,7 +262,7 @@ public sealed class EditorWindow : Window
         {
             if (settingAlias || Selected() is not { } widget || list.SelectedItem is not ListBoxItem item) return;
             widget.Alias = alias.Text;
-            item.Content = WidgetLabel(widget);
+            labels[widget.Id].Text = WidgetLabel(widget); labels[widget.Id].ToolTip = WidgetLabel(widget);
         };
         root.Children.Add(new TextBlock { Text = "Presentación compacta", Margin = new Thickness(0, 6, 0, 0) }); root.Children.Add(presentation);
         presentation.SelectionChanged += (_, _) => { if (!settingAlias && Selected() is { } widget && presentation.SelectedIndex >= 0) widget.Presentation = (WidgetPresentation)presentation.SelectedIndex; };

@@ -15,6 +15,36 @@ internal static class RegistryTests
     private static Task Connect(HomeAssistantProvider p, FakeHomeAssistant f) => p.ConfigureAsync(new() { ServerUrl = f.Address.AbsoluteUri, Enabled = true }, FakeHomeAssistant.Token);
     public static void Register(Action<string, Func<Task>> test)
     {
+        test("Proxmox enriches semantic metadata on the existing WS and preserves display data when details are incomplete", async () =>
+        {
+            await using var fixture = await FakeHomeAssistant.StartAsync();
+            fixture.EntityRegistry = new { entities = new[] { new { ei = "binary_sensor.random", di = "vm", pl = "proxmoxve", ai = "explicit" }, new { ei = "sensor.other", di = "vm", pl = "mqtt", ai = "hall" } } };
+            fixture.FullEntityRegistry = new[] { new { entity_id = "binary_sensor.random", device_id = "vm", platform = "proxmoxve", translation_key = "status", unique_id = "opaque_vm_status" } };
+            fixture.DeviceRegistry = new[] { new { id = "vm", name = "Synthetic", via_device_id = "node", model = "QEMU" } };
+            using var provider = Provider(); await Connect(provider, fixture); await Until(() => provider.State.Connection == HomeAssistantConnectionState.Connected);
+            var registry = provider.State.Registry;
+            Require(registry.Entities["binary_sensor.random"].TranslationKey == "status" && registry.Entities.ContainsKey("sensor.other"));
+            Require(registry.Entities["binary_sensor.random"].AreaId == "explicit");
+            Require(registry.Devices["vm"].ParentId == "node" && registry.Devices["vm"].Model == "QEMU");
+            Require(fixture.Commands.Count(c => c == "config/entity_registry/list") == 1 && fixture.Connections == 1 && fixture.Services == 0);
+            var count = fixture.Commands.Count;
+            for (var i = 0; i < 5; i++) ProxmoxSystems.Discover(registry);
+            Require(fixture.Commands.Count == count);
+            fixture.FullEntityRegistry = Array.Empty<object>(); await fixture.RegistryChangedAsync();
+            await Until(() => fixture.Commands.Count > count + 3);
+            Require(provider.State.Registry.Entities.ContainsKey("binary_sensor.random") && fixture.Services == 0);
+        });
+        test("the renamed proxmoxve_custom domain is enriched and discovered like proxmoxve", async () =>
+        {
+            await using var fixture = await FakeHomeAssistant.StartAsync();
+            fixture.EntityRegistry = new { entities = new[] { new { ei = "binary_sensor.random", di = "vm", pl = "proxmoxve_custom" } } };
+            fixture.FullEntityRegistry = new[] { new { entity_id = "binary_sensor.random", device_id = "vm", platform = "proxmoxve_custom", translation_key = "status", unique_id = "opaque_vm_status" } };
+            fixture.DeviceRegistry = new[] { new { id = "vm", name = "Synthetic", model = "QEMU" } };
+            using var provider = Provider(); await Connect(provider, fixture); await Until(() => provider.State.Connection == HomeAssistantConnectionState.Connected);
+            var candidate = ProxmoxSystems.Discover(provider.State.Registry).Single();
+            Require(candidate.Kind == HomeDeviceKind.ProxmoxVm && candidate.Entities.Single().TranslationKey == "status");
+            Require(ProxmoxSystems.StateCandidates(candidate, provider.State).Count == 1);
+        });
         test("registry parser accepts compact and verbose entries, malformed values and direct areas without guessing", () =>
         {
             using var entities = JsonDocument.Parse("""{"entities":[null,5,{"ei":"sensor.one","di":"device","ai":"override","pl":"mqtt","en":"Nombre"},{"entity_id":"sensor.two","device_id":"device","platform":"template"},{"entity_id":"sensor.disabled","disabled_by":"user"}]}""");
@@ -49,7 +79,7 @@ internal static class RegistryTests
             fixture.AreaRegistry = new[] { new { area_id = "hall", name = "Entrada actualizada" } };
             await fixture.RegistryChangedAsync(); await Until(() => provider.State.Registry.Areas["hall"].Name == "Entrada actualizada");
             Require(fixture.Commands.Count == commandCount + 3 && fixture.Connections == 1 && fixture.Services == 0);
-            Require(fixture.Commands.All(type => type == "subscribe_events" || type.EndsWith("/list", StringComparison.Ordinal) || type.EndsWith("/list_for_display", StringComparison.Ordinal)));
+            Require(fixture.Commands.All(type => type is "subscribe_events" or "get_states" || type.EndsWith("/list", StringComparison.Ordinal) || type.EndsWith("/list_for_display", StringComparison.Ordinal)));
             await provider.ConfigureAsync(new(), null);
             Require(provider.State.Registry.Entities.Count == 0 && provider.State.Registry.Devices.Count == 0);
         });

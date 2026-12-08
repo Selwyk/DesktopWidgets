@@ -26,11 +26,14 @@ internal sealed class FakeHomeAssistant : IAsyncDisposable
     public int Services => Volatile.Read(ref services);
     public int MaxActive => Volatile.Read(ref maxActive);
     public int TrapHits => Volatile.Read(ref trapHits);
-    public bool RejectAuth, RejectSubscription, RestUnauthorized, RedirectSnapshot, RedirectSocket;
+    public bool RejectAuth, RejectSubscription, RejectStates, RedirectSocket;
+    private int restSnapshots;
+    public int RestSnapshots => Volatile.Read(ref restSnapshots);
     public string ServiceMode = "normal";
     public ConcurrentQueue<string> Commands { get; } = new();
     public bool RejectRegistries, LegacyRegistry, MalformedRegistries;
     public object EntityRegistry { get; set; } = new { entities = new[] { new { ei = "binary_sensor.fixture_entry", ai = "hall", di = "door", pl = "mqtt" } } };
+    public object FullEntityRegistry { get; set; } = new[] { new { entity_id = "binary_sensor.fixture_entry", device_id = "door", area_id = "hall", platform = "mqtt" } };
     public object DeviceRegistry { get; set; } = new[] { new { id = "door", name = "Contacto real simulado", area_id = "living" } };
     public object AreaRegistry { get; set; } = new[] { new { area_id = "hall", name = "Entrada" }, new { area_id = "living", name = "Salón" } };
     public Func<string, Task>? OnCommand { get; set; }
@@ -50,15 +53,8 @@ internal sealed class FakeHomeAssistant : IAsyncDisposable
         var fixture = new FakeHomeAssistant(builder.Build());
         fixture.app.UseWebSockets();
         fixture.app.Map("/api/websocket", fixture.SocketAsync);
-        fixture.app.MapGet("/api/states", async (HttpContext context) =>
-        {
-            if (!fixture.Authorized(context) || fixture.RestUnauthorized) { context.Response.StatusCode = 401; return; }
-            if (fixture.RedirectSnapshot) { context.Response.Redirect("/trap"); return; }
-            var objects = fixture.lights.Values.Select(StateObject)
-                .Append(new { entity_id = "sensor.fake", state = "25", attributes = new { friendly_name = "Not a light" } })
-                .Append(Volatile.Read(ref fixture.doorState)).Concat(fixture.observations.Values);
-            await context.Response.WriteAsJsonAsync(objects);
-        });
+        // As a real HA holding one unserializable state: the REST snapshot fails as a whole.
+        fixture.app.MapGet("/api/states", () => { Interlocked.Increment(ref fixture.restSnapshots); return Results.StatusCode(500); });
         fixture.app.MapGet("/trap", () => { Interlocked.Increment(ref fixture.trapHits); return Results.Json(Array.Empty<object>()); });
         fixture.app.MapPost("/api/services/light/{service}", fixture.ServiceAsync);
         await fixture.app.StartAsync();
@@ -99,22 +95,28 @@ internal sealed class FakeHomeAssistant : IAsyncDisposable
                 object? result = type switch
                 {
                     "config/entity_registry/list_for_display" => EntityRegistry,
-                    "config/entity_registry/list" => new[] { new { entity_id = "binary_sensor.fixture_entry", device_id = "door", area_id = "hall", platform = "mqtt" } },
+                    "config/entity_registry/list" => FullEntityRegistry,
                     "config/device_registry/list" => DeviceRegistry, "config/area_registry/list" => AreaRegistry,
                     "subscribe_events" => null,
+                    "get_states" => States(),
                     _ => throw new InvalidOperationException("Unexpected command: " + type)
                 };
                 if (type == "subscribe_events") success = true;
-                await peer.SendAsync(new { id = commandId, type = "result", success, result = MalformedRegistries && type != "subscribe_events" ? "malformed" : result });
+                if (type == "get_states") success = !RejectStates;
+                await peer.SendAsync(new { id = commandId, type = "result", success, result = MalformedRegistries && type is not ("subscribe_events" or "get_states") ? "malformed" : result });
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or JsonException or IOException) { }
         finally { peers.TryRemove(id, out _); socket.Abort(); }
     }
+    private object[] States() => lights.Values.Select(StateObject)
+        .Append(new { entity_id = "sensor.fake", state = "25", attributes = new { friendly_name = "Not a light" } })
+        .Append(Volatile.Read(ref doorState)).Concat(observations.Values).ToArray();
     private async Task ServiceAsync(HttpContext context)
     {
         if (!Authorized(context)) { context.Response.StatusCode = 401; return; }
         Interlocked.Increment(ref services);
+        if (ServiceMode == "redirect") { context.Response.Redirect("/trap"); return; }
         using var body = await JsonDocument.ParseAsync(context.Request.Body);
         var id = body.RootElement.GetProperty("entity_id").GetString()!;
         var service = (string)context.Request.RouteValues["service"]!;
